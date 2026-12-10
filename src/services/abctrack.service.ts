@@ -453,7 +453,42 @@ class AbctrackService {
     id: number;
     overrides: Record<string, unknown>;
   }): Promise<void> {
-    const existing = await this.getClientRecord(args.id);
+    // One write per ABC Track client at a time. Without this,
+    // a profile sync (invoice.update webhook) and an enable (payment.create
+    // webhook) arriving in the same second both read the OLD record, and the
+    // later POST wrote the old expiration_date back over the new one.
+    // In-process queue per client id (the service runs as one instance on
+    // Render). Unlike a DB advisory lock this does not hold a Postgres
+    // connection while we wait on ABC Track, so a burst of webhooks cannot
+    // exhaust the connection pool.
+    const key = args.id;
+    const prev = this.clientQueues.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(() => this.fetchAndUpdateUnlocked(args));
+    const tail = run.catch(() => undefined);
+    this.clientQueues.set(key, tail);
+    try {
+      await run;
+    } finally {
+      if (this.clientQueues.get(key) === tail) this.clientQueues.delete(key);
+    }
+  }
+
+  private clientQueues = new Map<number, Promise<unknown>>();
+
+  private async fetchAndUpdateUnlocked(args: {
+    id: number;
+    overrides: Record<string, unknown>;
+  }): Promise<void> {
+    const fetched = await this.getClientRecord(args.id);
+    // Since ABC Track v4.8 (Dec 2026) GET /ui/admin/client/{id} answers with
+    // the HTML app page instead of JSON. Treat that as "no extra fields"
+    // (same effective behaviour as before) instead of indexing into a string.
+    const existing =
+      fetched && typeof fetched === 'object' && !Array.isArray(fetched)
+        ? fetched
+        : fetched
+          ? ({} as Record<string, unknown>)
+          : null;
     if (!existing) {
       throw new PermanentHttpError(
         `abctrack client id=${args.id} not found — cannot update`,
@@ -461,7 +496,7 @@ class AbctrackService {
       );
     }
     const body = this.buildUpdateBody(existing, args.overrides);
-    await abctrackRequest({
+    const res = await abctrackRequest<unknown>({
       method: 'POST',
       url: `${env.ABCTRACK_ENDPOINT_CLIENT_BASE}/${args.id}`,
       data: body,
@@ -471,6 +506,62 @@ class AbctrackService {
       // with a generic "Whoops" envelope.
       headers: { form: 'true' },
     });
+
+    // ABC Track can answer HTTP 200 with {"status":0,"errors":{...}} when it
+    // refuses the save. That used to be logged as "ok".
+    const rb = res?.data as Record<string, unknown> | undefined;
+    const errs = rb && typeof rb === 'object' ? rb.errors : undefined;
+    const hasErrors =
+      !!errs && typeof errs === 'object' && Object.keys(errs as object).length > 0;
+    if (rb && typeof rb === 'object' && (rb.status === 0 || rb.status === '0') && hasErrors) {
+      const preview = JSON.stringify(rb).slice(0, 500);
+      logger.error({ id: args.id, preview }, 'abctrack.update.rejected');
+      throw new TransientHttpError(`ABC Track rejected update for client ${args.id}: ${preview}`);
+    }
+
+    // Read back and make sure ABC Track really saved the new expiration.
+    // If not, throw a TRANSIENT error: the caller logs an ERROR action and
+    // queues a retry instead of recording a false "ok".
+    const wanted = args.overrides.expiration_date;
+    if (typeof wanted === 'string' && wanted && Number(args.overrides.enable_expiration_date) === 1) {
+      await this.verifyExpiration(args.id, wanted);
+    }
+  }
+
+  /**
+   * Read the client's saved expiration straight from ABC Track's own edit
+   * form payload (GET /ui/admin/form/client/client/{id} → data.data), which
+   * returns `expiration_date` as "YYYY-MM-DD HH:MM:SS". (The table search
+   * does not match on id, so it cannot be used for this.)
+   * `wanted` is our "YYYY-MM-DD HH:MM" format; we compare the calendar date.
+   */
+  private async verifyExpiration(id: number, wanted: string): Promise<void> {
+    const want = wanted.slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(want)) return;
+    let shown = '';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await abctrackRequest<unknown>({
+        method: 'GET',
+        url: `${env.ABCTRACK_ENDPOINT_CLIENT_FORM}/${id}`,
+      });
+      const body = res.data as { data?: { data?: Record<string, unknown> } } | undefined;
+      const rec = body && typeof body === 'object' ? body.data?.data : undefined;
+      if (!rec || typeof rec !== 'object') {
+        // Unexpected shape — don't block the pipeline on a verification
+        // problem we can't interpret; just log it loudly.
+        logger.warn({ id }, 'abctrack.verify.unreadable-form-payload');
+        return;
+      }
+      shown = String(rec.expiration_date ?? '');
+      if (shown.startsWith(want) && Number(rec.enable_expiration_date) === 1) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    logger.error({ id, wanted, shown }, 'abctrack.verify.expiration-not-saved');
+    throw new TransientHttpError(
+      `ABC Track did not save expiration for client ${id}: wanted ${want}, ABC Track has "${shown || 'nothing'}"`,
+    );
   }
 
   // ── public API ────
