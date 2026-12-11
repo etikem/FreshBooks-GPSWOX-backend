@@ -102,6 +102,11 @@ class AbctrackService {
     this.emailCache.set(key, { value, expiresAt: Date.now() + ttl });
   }
   /** Test/admin hook — clears the email lookup cache. */
+  /** Drop one email from the lookup cache so the next lookup hits ABC Track. */
+  forgetEmail(email: string): void {
+    this.emailCache.delete(email.trim().toLowerCase());
+  }
+
   clearEmailCache(): void {
     this.emailCache.clear();
   }

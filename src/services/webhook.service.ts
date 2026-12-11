@@ -1041,28 +1041,57 @@ export async function evaluateAndApply(args: {
     });
 
     if (decision.shouldRestore) {
-      if (!client.gpswoxUserId) {
-        // No ABC Track user matches this client's email. The operator needs
-        // to create a matching user in ABC Track; the next sync will link it.
-        const note =
-          "Decision was RESTORE, but no ABC Track user has this client's email. Create a user in ABC Track with this email so the next sync can enable access.";
+      // Owner's rule (Dec 2026): every time a client pays, find the ABC Track
+      // account by the client's CURRENT email and extend THAT account. The
+      // saved gpswoxUserId is only a cache — emails get changed and accounts
+      // get re-created, and a stale id extended the wrong account.
+      // No account with that email → do NOT guess: log an ERROR and stop.
+      const email = (client.email ?? '').trim();
+      const placeholder = !email || email.toLowerCase().endsWith('@no-email.local');
+      let resolvedId: string | null = null;
+      if (!placeholder) {
+        abctrackService.forgetEmail(email);
+        const hit = await abctrackService.findUserByEmail(email);
+        if (hit && hit.id !== undefined && hit.id !== null) resolvedId = String(hit.id);
+      }
+      if (!resolvedId) {
+        const note = placeholder
+          ? 'Client paid, but has no email in FreshBooks. Nothing was extended in ABC Track. Add the email in FreshBooks (same as in ABC Track).'
+          : `Client paid, but no ABC Track account has the email ${email}. Nothing was extended. Make sure the ABC Track account uses exactly this email, then sync again.`;
+        await prisma.actionLog.create({
+          data: {
+            clientId: client.id,
+            kind: 'ERROR',
+            message: note,
+            details: { email, previousGpswoxUserId: client.gpswoxUserId ?? null },
+          },
+        });
         await prisma.client.update({
           where: { id: client.id },
-          data: {
-            // Don't flip ACTIVE prematurely — keep prior status until mapped.
-            lastSyncedAt: new Date(),
-          },
+          data: { lastSyncedAt: new Date() },
         });
         await prisma.syncRun.update({
           where: { id: run.id },
+          data: { outcome: 'NO_CHANGE', finishedAt: new Date(), notes: note },
+        });
+        logger.warn({ clientId: client.id, email }, 'evaluate.restore-no-abctrack-account-for-email');
+        return;
+      }
+      if (resolvedId !== client.gpswoxUserId) {
+        await prisma.client.update({
+          where: { id: client.id },
+          data: { gpswoxUserId: resolvedId },
+        });
+        await prisma.actionLog.create({
           data: {
-            outcome: 'NO_CHANGE',
-            finishedAt: new Date(),
-            notes: note,
+            clientId: client.id,
+            kind: 'GPSWOX_MATCHED',
+            message: `Linked to ABC Track account ${resolvedId} by email ${email} (was ${client.gpswoxUserId ?? 'none'}).`,
+            details: { email, from: client.gpswoxUserId ?? null, to: resolvedId },
           },
         });
-        logger.warn({ clientId: client.id }, 'evaluate.restore-blocked-no-mapping');
-        return;
+        logger.info({ clientId: client.id, email, from: client.gpswoxUserId, to: resolvedId }, 'evaluate.relinked-by-email');
+        client.gpswoxUserId = resolvedId;
       }
       await applyEnable({
         clientId: client.id,
