@@ -3,6 +3,7 @@ import { env } from '../config/env';
 import { logger } from '../utils/logger';
 import { RetryStatus } from '@prisma/client';
 import { abctrackService } from './abctrack.service';
+import { sendAdminAlert } from '../utils/admin-alert';
 
 export type RetryOperation =
   | 'gpswox.enable'
@@ -111,6 +112,16 @@ export async function pollAndRunOnce(now: Date = new Date()): Promise<number> {
         { jobId: job.id, op: job.operation, exhausted, err: message },
         'retry.failed-attempt',
       );
+      if (exhausted) {
+        const who =
+          (typeof (job.payload as Record<string, unknown>)?.email === 'string'
+            ? String((job.payload as Record<string, unknown>).email)
+            : '') || job.clientId;
+        sendAdminAlert(
+          `ABC Track was NOT updated for ${who} after ${job.attempts + 1} tries: ${message}. Please extend this client manually in ABC Track.`,
+          `${job.clientId}:retry-exhausted`,
+        );
+      }
     }
   }
 

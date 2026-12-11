@@ -9,6 +9,7 @@ import { abctrackService } from './abctrack.service';
 import { clientMappingService } from './client-mapping.service';
 import { decideAccess } from './balance.engine';
 import { enqueueRetry } from './retry.service';
+import { sendAdminAlert } from '../utils/admin-alert';
 import { TransientHttpError } from '../utils/http';
 import { toMoney } from '../utils/decimal';
 
@@ -1075,6 +1076,12 @@ export async function evaluateAndApply(args: {
           data: { outcome: 'NO_CHANGE', finishedAt: new Date(), notes: note },
         });
         logger.warn({ clientId: client.id, email }, 'evaluate.restore-no-abctrack-account-for-email');
+        sendAdminAlert(
+          placeholder
+            ? `Payment NOT applied: FreshBooks client ${client.name ?? client.freshbooksClientId} has no email. Add the email in FreshBooks (same as in ABC Track), then press Sync in the dashboard.`
+            : `Payment NOT applied: no ABC Track account with email ${email}. Make the email the same in ABC Track and FreshBooks, then press Sync in the dashboard.`,
+          `${client.id}:no-account`,
+        );
         return;
       }
       if (resolvedId !== client.gpswoxUserId) {
@@ -1142,6 +1149,12 @@ export async function evaluateAndApply(args: {
   } catch (err) {
     const message = (err as Error).message;
     logger.error({ err: message, clientId: client.id }, 'evaluate.failed');
+    if (!(err instanceof TransientHttpError)) {
+      sendAdminAlert(
+        `Automation error for ${client.email ?? client.freshbooksClientId}: ${message}. Please check this client in ABC Track.`,
+        `${client.id}:evaluate-failed`,
+      );
+    }
     await prisma.actionLog.create({
       data: {
         clientId: client.id,
