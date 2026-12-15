@@ -4,6 +4,7 @@ import { env } from './config/env';
 import { logger } from './utils/logger';
 import { webhookRouter } from './routes/webhook.routes';
 import { adminRouter } from './routes/admin.routes';
+import { bankRouter } from './routes/bank.routes';
 import { errorHandler } from './middleware/error-handler';
 import { checkFreshbooksTokenAtStartup } from './utils/freshbooks-token';
 import { catchUpUnprocessedEvents } from './services/webhook.service';
@@ -66,6 +67,7 @@ app.get('/health/db', async (_req, res) => {
   }
 });
 
+app.use('/bank', bankRouter);
 app.use('/admin', adminRouter);
 
 app.use(errorHandler);

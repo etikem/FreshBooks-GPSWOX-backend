@@ -158,6 +158,8 @@ const schema = z.object({
     .url()
     .transform((v) => v.trim().replace(/[/,\s]+$/, '')),
   ABCTRACK_EMAIL: z.string().email(),
+  // Shared secret for the storeshine.net Bank Import page (server-to-server).
+  BANK_API_KEY: z.string().min(24).optional(),
   ABCTRACK_PASSWORD: z.string().min(1),
   // ABC Track splits its session login into two URLs: the GET that hands
   // out the XSRF-TOKEN cookie, and the POST that actually authenticates.

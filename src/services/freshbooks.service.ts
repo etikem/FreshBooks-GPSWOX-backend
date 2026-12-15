@@ -264,6 +264,50 @@ export class FreshBooksService {
    * Fetch ALL invoices for a given FreshBooks client (paginates internally).
    * Throws on transient errors so the caller can enqueue a retry.
    */
+  /**
+   * Record a payment on an invoice (Bank Import page, Dec 2026).
+   * NOT retried on timeout/5xx (noTransientRetry): the caller must check
+   * FreshBooks for its marker note before trying again.
+   */
+  async createPayment(args: {
+    invoiceId: string;
+    amount: string;
+    currencyCode?: string;
+    date: string; // YYYY-MM-DD
+    note: string;
+    type?: string;
+  }): Promise<string> {
+    const url = `/accounting/account/${this.accountId}/payments/payments`;
+    const amount: Record<string, string> = { amount: args.amount };
+    if (args.currencyCode) amount.code = args.currencyCode;
+    let res;
+    try {
+      res = await this.http.post(
+        url,
+        {
+          payment: {
+            invoiceid: Number(args.invoiceId),
+            amount,
+            date: args.date,
+            type: args.type ?? 'Bank Transfer',
+            note: args.note,
+          },
+        },
+        { noTransientRetry: true } as Record<string, unknown>,
+      );
+    } catch (err) {
+      throw rewriteAuthError(err);
+    }
+    const result = res.data?.response?.result ?? res.data?.response ?? res.data;
+    const p = (result?.payment ?? {}) as Record<string, unknown>;
+    const id = p.id ?? p.paymentid;
+    if (id === undefined || id === null) {
+      throw new Error('FreshBooks did not return a payment id');
+    }
+    logger.info({ invoiceId: args.invoiceId, paymentId: id, amount: args.amount }, 'freshbooks.payment.created');
+    return String(id);
+  }
+
   async listInvoicesForClient(freshbooksClientId: string): Promise<FreshbooksInvoice[]> {
     const all: FreshbooksInvoice[] = [];
     let page = 1;

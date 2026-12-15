@@ -221,6 +221,11 @@ export function createHttpClient(opts: HttpClientOptions): AxiosInstance {
       const isRateLimit = status === 429;
       const isTransient = !status || status >= 500 || status === 408;
       if (!isRateLimit && !isTransient) return Promise.reject(err);
+      // Non-idempotent calls (e.g. creating a payment) opt out of transient
+      // retries: a timeout/5xx may still have been applied server-side.
+      if (isTransient && (original as { noTransientRetry?: boolean }).noTransientRetry) {
+        return Promise.reject(err);
+      }
       if (status === 401) return Promise.reject(err);
 
       if (isRateLimit) stats.rateLimitHits += 1;
