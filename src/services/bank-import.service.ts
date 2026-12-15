@@ -218,7 +218,7 @@ async function finish(fp: string, status: BankRow['status'], result: string, ext
   return serialize(rows[0]!);
 }
 
-export async function processRow(fp: string, user?: string): Promise<BankRow> {
+export async function processRow(fp: string, user?: string, force = false): Promise<BankRow> {
   await ensureTable();
   const locked = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
     `UPDATE bank_transactions SET status='PROCESSING', processed_by=$2, processed_at=now()
@@ -257,6 +257,24 @@ export async function processRow(fp: string, user?: string): Promise<BankRow> {
     if (prior.length) {
       created.push(...prior.map((p) => p.id));
     } else {
+      // 2b. Same amount already booked around this date (e.g. entered by hand
+      // before the Bank Import page existed)? Stop and ask, unless forced.
+      if (!force) {
+        const txn = new Date(`${row.txn_date}T12:00:00Z`).getTime();
+        const twin = payments.find(
+          (p) =>
+            p.amount && p.amount.equals(amount) && p.paidAt &&
+            Math.abs(p.paidAt.getTime() - txn) <= 7 * 86400000,
+        );
+        if (twin) {
+          return finish(
+            fp,
+            'FAILED',
+            `POSSIBLE DOUBLE: FreshBooks already has a payment of ${amount.toFixed(2)} on ${twin.paidAt!.toISOString().slice(0, 10)} for AT-${at}. Nothing booked. Use "Book anyway" only if this is really a new payment.`,
+            { clientName },
+          );
+        }
+      }
       // 3. Oldest open invoices first.
       const invoices = (await freshbooksService.listInvoicesForClient(at))
         .filter((i) => i.balance.gt(0) && !['draft', 'deleted'].includes(String(i.status).toLowerCase()))

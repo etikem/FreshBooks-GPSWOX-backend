@@ -47,7 +47,7 @@ bankRouter.post('/process', async (req, res, next) => {
       res.status(400).json({ error: 'bad fingerprint' });
       return;
     }
-    res.json({ row: await processRow(fp, req.body?.user ? String(req.body.user) : undefined) });
+    res.json({ row: await processRow(fp, req.body?.user ? String(req.body.user) : undefined, req.body?.force === true) });
   } catch (err) {
     const status = (err as { status?: number }).status;
     if (status === 404) {
