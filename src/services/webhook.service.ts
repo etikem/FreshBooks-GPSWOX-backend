@@ -12,6 +12,7 @@ import { enqueueRetry } from './retry.service';
 import { sendAdminAlert } from '../utils/admin-alert';
 import { TransientHttpError } from '../utils/http';
 import { toMoney } from '../utils/decimal';
+import { accessAnchor } from './prepaid.service';
 
 /**
  * Recompute Client.lastPaymentAt from the PaymentLog table. Called after
@@ -617,6 +618,19 @@ async function recordPaymentLog(
     (obj.invoice_id as string | undefined) ??
     null;
 
+  // The storeshine admin page (Bank Import / office payment) already logged
+  // this exact FreshBooks payment when it booked it — don't add a twin.
+  if (freshbooksPaymentId) {
+    const own = await prisma.paymentLog.findFirst({
+      where: { clientId, freshbooksPaymentId, source: 'bank' },
+      select: { id: true },
+    });
+    if (own) {
+      await refreshLastPaymentAt(clientId);
+      return;
+    }
+  }
+
   // Back-dating adjustment: the later of the payment date and the settled
   // invoice's date. This is what drives access (via lastPaymentAt).
   const effectivePaidAt = await computeEffectivePaidAt({ paidAt, invoiceId });
@@ -638,6 +652,47 @@ async function recordPaymentLog(
   // Keep the denormalised `lastPaymentAt` on Client in sync. The decision
   // engine reads it directly.
   await refreshLastPaymentAt(clientId);
+}
+
+/**
+ * Log a payment that the storeshine admin page itself just created in
+ * FreshBooks, so access is computed from it immediately (the FreshBooks
+ * webhook for the same payment arrives later and is then skipped, see
+ * recordPaymentLog). Idempotent per FreshBooks payment id.
+ */
+export async function recordOwnPayment(args: {
+  clientId: string;
+  freshbooksPaymentId: string;
+  invoiceId: string | null;
+  amount: string;
+  currency: string;
+  paidAt: Date;
+  note?: string;
+}): Promise<void> {
+  const exists = await prisma.paymentLog.findFirst({
+    where: { clientId: args.clientId, freshbooksPaymentId: args.freshbooksPaymentId },
+    select: { id: true },
+  });
+  if (!exists) {
+    const effectivePaidAt = await computeEffectivePaidAt({
+      paidAt: args.paidAt,
+      invoiceId: args.invoiceId,
+    });
+    await prisma.paymentLog.create({
+      data: {
+        clientId: args.clientId,
+        freshbooksPaymentId: args.freshbooksPaymentId,
+        invoiceId: args.invoiceId,
+        amount: args.amount,
+        currency: args.currency,
+        paidAt: args.paidAt,
+        effectivePaidAt,
+        source: 'bank',
+        rawPayload: { via: 'storeshine-admin', note: args.note ?? null } as Prisma.InputJsonValue,
+      },
+    });
+  }
+  await refreshLastPaymentAt(args.clientId);
 }
 
 /**
@@ -762,7 +817,7 @@ async function tryAutoMapGpswoxUser(
     // locally; ABC Track shows them but their access is not extended.
     const decision = decideAccess({
       isUnlimited: client.isUnlimited,
-      latestPaymentAt: client.lastPaymentAt,
+      latestPaymentAt: await accessAnchor(client.id, client.lastPaymentAt),
       now: new Date(),
     });
     const expiration = decision.shouldRestore
@@ -1023,7 +1078,7 @@ export async function evaluateAndApply(args: {
 
     const decision = decideAccess({
       isUnlimited: client.isUnlimited,
-      latestPaymentAt: client.lastPaymentAt,
+      latestPaymentAt: await accessAnchor(client.id, client.lastPaymentAt),
       now: new Date(),
     });
 

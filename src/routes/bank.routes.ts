@@ -5,7 +5,7 @@
 import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import { env } from '../config/env';
-import { importRows, processRow, recentRows } from '../services/bank-import.service';
+import { importRows, processRow, recentRows, notifyRow, officeLookup, officePay } from '../services/bank-import.service';
 
 export const bankRouter = Router();
 
@@ -47,14 +47,70 @@ bankRouter.post('/process', async (req, res, next) => {
       res.status(400).json({ error: 'bad fingerprint' });
       return;
     }
-    res.json({ row: await processRow(fp, req.body?.user ? String(req.body.user) : undefined, req.body?.force === true) });
+    const months = Number(req.body?.months ?? 0);
+    res.json({
+      row: await processRow(fp, req.body?.user ? String(req.body.user) : undefined, {
+        force: req.body?.force === true,
+        confirmOld: req.body?.confirmOld === true,
+        months: months > 1 ? months : undefined,
+      }),
+    });
   } catch (err) {
-    const status = (err as { status?: number }).status;
-    if (status === 404) {
-      res.status(404).json({ error: 'unknown transaction' });
+    sendErr(res, next, err);
+  }
+});
+
+function sendErr(res: Response, next: NextFunction, err: unknown): void {
+  const e = err as { status?: number; code?: string; message?: string };
+  if (e.status && e.status >= 400 && e.status < 500 || e.status === 503) {
+    res.status(e.status).json({ error: e.message, code: e.code ?? null });
+    return;
+  }
+  next(err);
+}
+
+bankRouter.post('/notify', async (req, res, next) => {
+  try {
+    const fp = String(req.body?.fingerprint ?? '');
+    if (!/^[a-f0-9]{64}$/.test(fp)) {
+      res.status(400).json({ error: 'bad fingerprint' });
       return;
     }
-    next(err);
+    res.json({ row: await notifyRow(fp, req.body?.user ? String(req.body.user) : undefined) });
+  } catch (err) {
+    sendErr(res, next, err);
+  }
+});
+
+bankRouter.post('/office/lookup', async (req, res, next) => {
+  try {
+    const client = await officeLookup(String(req.body?.q ?? ''));
+    if (!client) {
+      res.status(404).json({ error: 'No client found' });
+      return;
+    }
+    res.json({ client });
+  } catch (err) {
+    sendErr(res, next, err);
+  }
+});
+
+bankRouter.post('/office/pay', async (req, res, next) => {
+  try {
+    const b = req.body ?? {};
+    res.json({
+      row: await officePay({
+        at: String(b.at ?? ''),
+        amount: b.amount,
+        method: b.method === 'swipe' ? 'swipe' : 'cash',
+        user: b.user ? String(b.user) : undefined,
+        invoiceNumber: b.invoiceNumber ? String(b.invoiceNumber) : null,
+        months: Number(b.months ?? 0) || undefined,
+        note: b.note ? String(b.note) : undefined,
+      }),
+    });
+  } catch (err) {
+    sendErr(res, next, err);
   }
 });
 

@@ -308,6 +308,31 @@ export class FreshBooksService {
     return String(id);
   }
 
+  /** Find one invoice by its invoice number (e.g. "012220"). Read-only. */
+  async findInvoiceByNumber(
+    invoiceNumber: string,
+  ): Promise<{ invoice: FreshbooksInvoice; customerId: string | null } | null> {
+    const url = `/accounting/account/${this.accountId}/invoices/invoices`;
+    let res;
+    try {
+      res = await this.http.get(url, {
+        params: { 'search[invoice_number]': invoiceNumber, per_page: 5, include: ['lines', 'payments'] },
+      });
+    } catch (err) {
+      throw rewriteAuthError(err);
+    }
+    const result = res.data?.response?.result ?? res.data?.response ?? res.data;
+    for (const raw of (result?.invoices ?? []) as unknown[]) {
+      const inv = this.parseInvoice(raw);
+      if (inv && String(inv.invoiceNumber ?? '').replace(/^0+/, '') === invoiceNumber.replace(/^0+/, '')) {
+        const r = raw as Record<string, unknown>;
+        const cid = r.customerid ?? r.customer_id ?? null;
+        return { invoice: inv, customerId: cid === null ? null : String(cid) };
+      }
+    }
+    return null;
+  }
+
   async listInvoicesForClient(freshbooksClientId: string): Promise<FreshbooksInvoice[]> {
     const all: FreshbooksInvoice[] = [];
     let page = 1;
