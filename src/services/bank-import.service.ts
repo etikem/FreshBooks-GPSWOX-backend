@@ -107,6 +107,7 @@ function ensureTable(): Promise<void> {
         'notified_by text',
         'notified_at timestamptz',
         'notify_result text',
+        'rechecked_at timestamptz',
       ]) {
         await prisma.$executeRawUnsafe(`ALTER TABLE bank_transactions ADD COLUMN IF NOT EXISTS ${col}`);
       }
@@ -240,6 +241,14 @@ export async function importRows(args: {
       }
     }
     const status = at ? 'NEW' : 'UNRECOGNIZED';
+    if (at) {
+      await prisma.$executeRawUnsafe(
+        `UPDATE bank_transactions SET status='NEW', at_number=$2, invoice_number=COALESCE($3, invoice_number)
+          WHERE fingerprint=$1 AND status='UNRECOGNIZED'`,
+        fingerprint,
+        at, invoiceNo,
+      );
+    }
 
     const inserted = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
       `INSERT INTO bank_transactions
@@ -266,8 +275,38 @@ export async function importRows(args: {
   return { rows: out, skipped };
 }
 
+/**
+ * Rows stored as UNRECOGNIZED before invoice-number recognition existed (or
+ * before the invoice was in the cache): try again once, cheap (local cache).
+ */
+async function recheckUnrecognized(): Promise<void> {
+  const rows = await prisma.$queryRawUnsafe<Array<{ fingerprint: string; description: string | null; reference: string | null; name: string | null }>>(
+    `SELECT fingerprint, description, reference, name FROM bank_transactions
+      WHERE status='UNRECOGNIZED' AND rechecked_at IS NULL LIMIT 500`,
+  );
+  for (const r of rows) {
+    let at = extractAtNumber(r.description ?? undefined, r.reference ?? undefined, r.name ?? undefined);
+    let inv: string | null = null;
+    const nums = extractInvoiceNumbers(r.description, r.reference);
+    if (nums.length) {
+      const hit = await clientForInvoiceNumber(nums);
+      if (hit && (!at || hit.at === at)) { at = hit.at; inv = hit.invoice; }
+    }
+    if (at) {
+      await prisma.$executeRawUnsafe(
+        `UPDATE bank_transactions SET status='NEW', at_number=$2, invoice_number=$3, rechecked_at=now()
+          WHERE fingerprint=$1 AND status='UNRECOGNIZED'`,
+        r.fingerprint, at, inv,
+      );
+    } else {
+      await prisma.$executeRawUnsafe(`UPDATE bank_transactions SET rechecked_at=now() WHERE fingerprint=$1`, r.fingerprint);
+    }
+  }
+}
+
 export async function recentRows(limit = 300): Promise<BankRow[]> {
   await ensureTable();
+  await recheckUnrecognized().catch((e) => logger.warn({ err: (e as Error).message }, 'bank.recheck.failed'));
   const rows = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
     `SELECT * FROM bank_transactions ORDER BY imported_at DESC, txn_date DESC LIMIT $1`,
     Math.min(Math.max(limit, 1), 2000),
@@ -627,7 +666,9 @@ export async function officeLookup(q: string): Promise<OfficeClient | null> {
     at,
     name,
     email: (f.email as string) ?? local?.email ?? null,
-    phone: toE164(local?.mobilePhone) ?? toE164((f.mob_phone as string) ?? null),
+    phone:
+      toE164(local?.mobilePhone) ?? toE164(local?.businessPhone) ?? toE164(local?.homePhone) ??
+      toE164((f.mob_phone as string) ?? null) ?? toE164((f.bus_phone as string) ?? null) ?? toE164((f.home_phone as string) ?? null),
     abcExpiresAt: local?.accessExpiresAt ? local.accessExpiresAt.toISOString() : null,
     isUnlimited: !!local?.isUnlimited,
     monthlyFee: fee,
