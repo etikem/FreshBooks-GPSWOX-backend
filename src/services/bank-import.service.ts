@@ -351,6 +351,12 @@ export function addMonthsIso(iso: string, n: number): string {
   return first.toISOString().slice(0, 10);
 }
 const monLabel = (iso: string) => `${MON[Number(iso.slice(5, 7)) - 1]} ${iso.slice(0, 4)}`;
+/** Month an invoice is for: issued on the 1st–19th = that month, on the 20th or later (e.g. the 25th) = next month. */
+export function serviceMonth(d: Date | null): string | null {
+  if (!d) return null;
+  const iso = d.toISOString().slice(0, 10);
+  return monLabel(Number(iso.slice(8, 10)) >= 20 ? addMonthsIso(`${iso.slice(0, 8)}01`, 1) : iso);
+}
 
 export async function processRow(fp: string, user?: string, opts: ProcessOpts = {}): Promise<BankRow> {
   await ensureTable();
@@ -488,7 +494,8 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
           id, invoiceId: inv.id, amount: pay.toFixed(2), currency: inv.currency || 'XCG',
           paidAt: new Date(`${row.txn_date}T12:00:00Z`),
         });
-        booked.push(`${pay.toFixed(2)} on invoice ${inv.invoiceNumber ?? inv.id}`);
+        const sm = serviceMonth(inv.issuedDate);
+        booked.push(`${pay.toFixed(2)} on invoice ${inv.invoiceNumber ?? inv.id}${sm ? ` [${sm}]` : ''}`);
         remaining = remaining.minus(pay);
       }
       // 3b. Months in advance: 1 invoice for N months (same lines as the

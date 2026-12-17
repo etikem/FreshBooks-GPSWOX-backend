@@ -52,3 +52,12 @@ describe('advance months dates', () => {
     expect(d.effectiveAccessExpiresAt?.toISOString()).toBe('2027-07-10T08:00:00.000Z');
   });
 });
+
+import { serviceMonth } from '../src/services/bank-import.service';
+describe('invoice service month', () => {
+  it('1st = that month, 25th = next month', () => {
+    expect(serviceMonth(new Date('2026-12-01T00:00:00Z'))).toBe('Dec 2026');
+    expect(serviceMonth(new Date('2026-12-25T00:00:00Z'))).toBe('Jan 2027');
+    expect(serviceMonth(null)).toBeNull();
+  });
+});
