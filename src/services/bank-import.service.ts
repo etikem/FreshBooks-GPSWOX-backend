@@ -36,6 +36,8 @@ export type BankRowIn = {
   description?: string;
   reference?: string;
   currency?: string;
+  /** Bank's own transaction id (NOT part of the fingerprint, so old imports still match). */
+  txn_id?: string;
 };
 
 export type BankRow = {
@@ -53,6 +55,7 @@ export type BankRow = {
   client_name: string | null;
   abc_expires_at: string | null;
   invoice_number: string | null;
+  txn_id: string | null;
   kind: string | null; // 'bank' | 'office'
   method: string | null; // office: 'cash' | 'swipe'
   months: number | null;
@@ -110,6 +113,7 @@ function ensureTable(): Promise<void> {
         'notify_result text',
         'rechecked_at timestamptz',
         'advance_amount numeric(14,2)',
+        'txn_id text',
       ]) {
         await prisma.$executeRawUnsafe(`ALTER TABLE bank_transactions ADD COLUMN IF NOT EXISTS ${col}`);
       }
@@ -255,21 +259,23 @@ export async function importRows(args: {
 
     const inserted = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
       `INSERT INTO bank_transactions
-         (fingerprint, bank, txn_date, amount, currency, name, description, reference, at_number, status, source_file, imported_by, invoice_number)
-       VALUES ($1,$2,$3::date,$4::numeric,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         (fingerprint, bank, txn_date, amount, currency, name, description, reference, at_number, status, source_file, imported_by, invoice_number, txn_id)
+       VALUES ($1,$2,$3::date,$4::numeric,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
        ON CONFLICT (fingerprint) DO NOTHING
        RETURNING *`,
       fingerprint, bank, date, amount.toFixed(2), r.currency ?? null,
       (r.name ?? '').toString().trim() || null, (r.description ?? '').toString().trim() || null,
       (r.reference ?? '').toString().trim() || null, at, status,
       args.fileName ?? null, args.user ?? null, invoiceNo,
+      (r.txn_id ?? '').toString().trim().slice(0, 60) || null,
     );
     if (inserted.length) {
       out.push({ ...serialize(inserted[0]!), already: false });
     } else {
       const ex = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
-        `UPDATE bank_transactions SET import_count = import_count + 1 WHERE fingerprint = $1 RETURNING *`,
-        fingerprint,
+        `UPDATE bank_transactions SET import_count = import_count + 1, txn_id = COALESCE(txn_id, $2)
+          WHERE fingerprint = $1 RETURNING *`,
+        fingerprint, (r.txn_id ?? '').toString().trim().slice(0, 60) || null,
       );
       if (ex.length) out.push({ ...serialize(ex[0]!), already: true });
     }
