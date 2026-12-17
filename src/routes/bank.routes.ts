@@ -61,7 +61,16 @@ bankRouter.post('/process', async (req, res, next) => {
 });
 
 function sendErr(res: Response, next: NextFunction, err: unknown): void {
-  const e = err as { status?: number; code?: string; message?: string };
+  const e = err as { status?: number; code?: string; message?: string; name?: string };
+  // FreshBooks (or ABC Track) down / timing out: say so plainly instead of "internal error".
+  const m = String(e.message ?? '');
+  if (!e.status && (e.name === 'TransientHttpError' || /\b(502|503|504)\b|ECONNRESET|ETIMEDOUT|ENOTFOUND|socket hang up|timeout/i.test(m))) {
+    res.status(503).json({
+      error: 'FreshBooks is not reachable right now (problem on their side). Nothing was booked. Please try again later.',
+      code: 'UPSTREAM_DOWN',
+    });
+    return;
+  }
   if (e.status && e.status >= 400 && e.status < 500 || e.status === 503) {
     res.status(e.status).json({ error: e.message, code: e.code ?? null });
     return;
