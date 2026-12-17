@@ -817,3 +817,37 @@ export async function officePay(args: {
   // An office payment is new by definition: no "possible double" stop.
   return processRow(fp, args.user, { force: true, confirmOld: true, months: months ?? undefined });
 }
+
+// ─── Manually add the AT-number to an unrecognized payment ────────────────
+
+export async function assignAt(fp: string, atIn: string, user?: string): Promise<BankRow> {
+  await ensureTable();
+  const at = String(extractAtNumber(atIn) ?? atIn).replace(/\D/g, '').replace(/^0+/, '');
+  if (!/^\d{3,10}$/.test(at)) throw Object.assign(new Error('Type a valid AT-number (e.g. AT-1216805)'), { status: 400 });
+  const cur = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+    `SELECT * FROM bank_transactions WHERE fingerprint=$1`, fp,
+  );
+  if (!cur.length) throw Object.assign(new Error('Unknown transaction'), { status: 404 });
+  const row = serialize(cur[0]!);
+  if (!['UNRECOGNIZED', 'NEW', 'FAILED'].includes(row.status)) {
+    throw Object.assign(new Error('This payment is already processed'), { status: 409 });
+  }
+  // The client must really exist in FreshBooks.
+  const fbClient = await freshbooksService.getClient(at);
+  if (!fbClient) throw Object.assign(new Error(`No FreshBooks client with AT-${at}`), { status: 404 });
+  const f = fbClient as Record<string, unknown>;
+  const clientName =
+    [f.organization, [f.fname, f.lname].filter(Boolean).join(' ')]
+      .map((x) => (x ? String(x).trim() : ''))
+      .find((x) => x) || null;
+  const upd = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+    `UPDATE bank_transactions
+        SET at_number=$2, status='NEW', client_name=$3,
+            result=$4
+      WHERE fingerprint=$1 AND status IN ('UNRECOGNIZED','NEW','FAILED') RETURNING *`,
+    fp, at, clientName, `AT-number added by hand by ${user ?? '?'}`,
+  );
+  if (!upd.length) throw Object.assign(new Error('This payment is already processed'), { status: 409 });
+  logger.info({ fp, at, user }, 'bank.assign-at');
+  return serialize(upd[0]!);
+}
