@@ -37,3 +37,18 @@ describe('prepaid anchor → expiry', () => {
     expect(d.effectiveAccessExpiresAt?.toISOString()).toBe('2027-06-10T08:00:00.000Z');
   });
 });
+
+import { addMonthsIso } from '../src/services/bank-import.service';
+describe('advance months dates', () => {
+  it('moves the recurring date', () => {
+    expect(addMonthsIso('2027-01-01', 6)).toBe('2027-07-01');
+    expect(addMonthsIso('2027-01-01', 5)).toBe('2027-06-01');
+    expect(addMonthsIso('2026-12-25', 12)).toBe('2027-12-25');
+    expect(addMonthsIso('2027-01-31', 1)).toBe('2027-02-28');
+  });
+  it('Jan–Jun paid in advance → access until 10 July', () => {
+    const anchor = new Date('2027-06-01T12:00:00Z'); // through_date = last replaced invoice
+    const d = decideAccess({ isUnlimited: false, latestPaymentAt: anchor, now: new Date('2026-12-17T00:00:00Z') });
+    expect(d.effectiveAccessExpiresAt?.toISOString()).toBe('2027-07-10T08:00:00.000Z');
+  });
+});

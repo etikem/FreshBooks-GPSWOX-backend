@@ -308,6 +308,105 @@ export class FreshBooksService {
     return String(id);
   }
 
+  /**
+   * Active monthly recurring profiles ("invoice profiles") of one client.
+   * The FreshBooks list ignores the customer filter, so we page through all
+   * profiles (a few hundred) and filter here; cached for 5 minutes.
+   */
+  private profileCache: { at: number; rows: Record<string, unknown>[] } | null = null;
+  async listInvoiceProfilesForClient(customerId: string): Promise<Record<string, unknown>[]> {
+    if (!this.profileCache || Date.now() - this.profileCache.at > 5 * 60000) {
+      const rows: Record<string, unknown>[] = [];
+      for (let page = 1; page <= 50; page++) {
+        let res;
+        try {
+          res = await this.http.get(`/accounting/account/${this.accountId}/invoice_profiles/invoice_profiles`, {
+            params: { per_page: 100, page },
+          });
+        } catch (err) {
+          throw rewriteAuthError(err);
+        }
+        const result = res.data?.response?.result ?? {};
+        rows.push(...((result.invoice_profiles ?? []) as Record<string, unknown>[]));
+        if (page >= Number(result.pages ?? 1)) break;
+      }
+      this.profileCache = { at: Date.now(), rows };
+    }
+    return this.profileCache.rows.filter(
+      (p) => String(p.customerid) === String(customerId) && Number(p.vis_state ?? 0) === 0 && !p.disable,
+    );
+  }
+
+  async getInvoiceProfile(profileId: string): Promise<Record<string, unknown> | null> {
+    let res;
+    try {
+      res = await this.http.get(
+        `/accounting/account/${this.accountId}/invoice_profiles/invoice_profiles/${profileId}`,
+        { params: { include: ['lines'] } },
+      );
+    } catch (err) {
+      throw rewriteAuthError(err);
+    }
+    return (res.data?.response?.result?.invoice_profile ?? null) as Record<string, unknown> | null;
+  }
+
+  /** Move the next issue date of a recurring profile (FreshBooks field create_date). */
+  async setProfileNextDate(profileId: string, date: string): Promise<string | null> {
+    try {
+      await this.http.put(
+        `/accounting/account/${this.accountId}/invoice_profiles/invoice_profiles/${profileId}`,
+        { invoice_profile: { create_date: date } },
+        { noTransientRetry: true } as Record<string, unknown>,
+      );
+    } catch (err) {
+      throw rewriteAuthError(err);
+    }
+    this.profileCache = null;
+    const after = await this.getInvoiceProfile(profileId);
+    return after ? String(after.create_date ?? '') : null;
+  }
+
+  /** Create an invoice (marked as sent, no e-mail). Never auto-retried. */
+  async createInvoice(args: {
+    customerId: string;
+    date: string;
+    currencyCode: string;
+    poNumber?: string;
+    terms?: string;
+    lines: Array<Record<string, unknown>>;
+  }): Promise<{ id: string; number: string | null; total: import('decimal.js').default | null }> {
+    let res;
+    try {
+      res = await this.http.post(
+        `/accounting/account/${this.accountId}/invoices/invoices`,
+        {
+          invoice: {
+            customerid: Number(args.customerId),
+            create_date: args.date,
+            currency_code: args.currencyCode,
+            po_number: args.poNumber ?? '',
+            terms: args.terms ?? '',
+            due_offset_days: 0,
+            action_mark_as_sent: true,
+            lines: args.lines,
+          },
+        },
+        { noTransientRetry: true } as Record<string, unknown>,
+      );
+    } catch (err) {
+      throw rewriteAuthError(err);
+    }
+    const inv = (res.data?.response?.result?.invoice ?? {}) as Record<string, unknown>;
+    const id = inv.id ?? inv.invoiceid;
+    if (id === undefined || id === null) throw new Error('FreshBooks did not return an invoice id');
+    logger.info({ invoiceId: id, customerId: args.customerId }, 'freshbooks.invoice.created');
+    return {
+      id: String(id),
+      number: (inv.invoice_number as string) ?? null,
+      total: readMoney(inv.outstanding ?? inv.amount),
+    };
+  }
+
   /** Find one invoice by its invoice number (e.g. "012220"). Read-only. */
   async findInvoiceByNumber(
     invoiceNumber: string,

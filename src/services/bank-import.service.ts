@@ -56,6 +56,7 @@ export type BankRow = {
   kind: string | null; // 'bank' | 'office'
   method: string | null; // office: 'cash' | 'swipe'
   months: number | null;
+  advance_amount: string | null;
   notified_by: string | null;
   notified_at: string | null;
   notify_result: string | null;
@@ -108,6 +109,7 @@ function ensureTable(): Promise<void> {
         'notified_at timestamptz',
         'notify_result text',
         'rechecked_at timestamptz',
+        'advance_amount numeric(14,2)',
       ]) {
         await prisma.$executeRawUnsafe(`ALTER TABLE bank_transactions ADD COLUMN IF NOT EXISTS ${col}`);
       }
@@ -201,6 +203,7 @@ function serialize(r: Record<string, unknown>): BankRow {
     abc_expires_at: d(r.abc_expires_at),
     notified_at: d(r.notified_at),
     months: r.months == null ? null : Number(r.months),
+    advance_amount: r.advance_amount == null ? null : new Decimal(String(r.advance_amount)).toFixed(2),
     imported_at: d(r.imported_at) as string,
     processed_at: d(r.processed_at),
     import_count: Number(r.import_count ?? 1),
@@ -332,6 +335,17 @@ async function finish(fp: string, status: BankRow['status'], result: string, ext
 
 export type ProcessOpts = { force?: boolean; confirmOld?: boolean; months?: number };
 
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** "2027-01-01" + 6 → "2027-07-01" (day kept, clamped to month end). */
+export function addMonthsIso(iso: string, n: number): string {
+  const [y, m, d] = iso.split('-').map(Number) as [number, number, number];
+  const first = new Date(Date.UTC(y, m - 1 + n, 1));
+  const last = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0)).getUTCDate();
+  first.setUTCDate(Math.min(d, last));
+  return first.toISOString().slice(0, 10);
+}
+const monLabel = (iso: string) => `${MON[Number(iso.slice(5, 7)) - 1]} ${iso.slice(0, 4)}`;
+
 export async function processRow(fp: string, user?: string, opts: ProcessOpts = {}): Promise<BankRow> {
   await ensureTable();
   const force = opts.force === true;
@@ -378,6 +392,28 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
         .map((x) => (x ? String(x).trim() : ''))
         .find((x) => x) || null;
 
+    // 1b. Paying months in advance: the client must have exactly ONE monthly
+    // recurring invoice (we move its next date). Checked before booking anything.
+    const advMonths = Math.round(Number(opts.months ?? row.months ?? 0));
+    const advAmount = row.advance_amount != null ? new Decimal(String(row.advance_amount)) : new Decimal(0);
+    let profile: Record<string, unknown> | null = null;
+    if (advMonths >= 1 && advAmount.gt(0)) {
+      if (advAmount.gt(amount)) return finish(fp, 'FAILED', 'Advance amount is more than the payment. Nothing booked.', { clientName });
+      const profs = (await freshbooksService.listInvoiceProfilesForClient(at)).filter((p) => String(p.frequency) === 'm');
+      if (profs.length !== 1) {
+        return finish(
+          fp, 'FAILED',
+          `Paying in advance needs exactly 1 monthly recurring invoice in FreshBooks; AT-${at} has ${profs.length}. Nothing booked.`,
+          { clientName },
+        );
+      }
+      profile = await freshbooksService.getInvoiceProfile(String(profs[0]!.id ?? profs[0]!.profileid));
+      if (!profile || !/^\d{4}-\d{2}-\d{2}$/.test(String(profile.create_date ?? ''))) {
+        return finish(fp, 'FAILED', `Could not read the recurring invoice of AT-${at}. Nothing booked.`, { clientName });
+      }
+    }
+    let prepaidInfo: { paymentId: string; months: number; through: string } | null = null;
+
     // 2. Already booked earlier (e.g. after a timeout)? Look for our marker.
     const payments = await freshbooksService.listPaymentsForClient(at);
     const prior = payments.filter((p) => String(p.raw.note ?? '').includes(marker));
@@ -419,10 +455,11 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
         );
         if (k > 0) invoices.unshift(...invoices.splice(k, 1));
       }
-      if (!invoices.length) {
+      const openPart = profile ? amount.minus(advAmount) : amount;
+      if (!invoices.length && openPart.gt(0)) {
         return finish(fp, 'FAILED', `No open invoice for AT-${at}. Nothing was booked.`, { clientName });
       }
-      let remaining = amount;
+      let remaining = openPart;
       const booked: string[] = [];
       for (const inv of invoices) {
         if (remaining.lte(0)) break;
@@ -433,6 +470,7 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
           amount: pay.toFixed(2),
           currencyCode: inv.currency || undefined,
           date: row.txn_date,
+          type: row.kind === 'office' ? (row.method === 'swipe' ? 'Credit Card' : 'Cash') : undefined,
           note:
             row.kind === 'office'
               ? `Office ${row.method ?? ''} ${marker} | by ${user ?? '?'}`
@@ -447,7 +485,57 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
         booked.push(`${pay.toFixed(2)} on invoice ${inv.invoiceNumber ?? inv.id}`);
         remaining = remaining.minus(pay);
       }
-      bookedText = `Booked ${booked.join(' + ')}`;
+      // 3b. Months in advance: 1 invoice for N months (same lines as the
+      // recurring invoice × N), paid in full, recurring next date moved N months.
+      let advText = '';
+      if (profile) {
+        const next = String(profile.create_date);
+        const through = addMonthsIso(next, advMonths - 1);
+        const newNext = addMonthsIso(next, advMonths);
+        const monthly = new Decimal(String((profile.amount as { amount?: string } | undefined)?.amount ?? '0'));
+        const factor = monthly.gt(0) ? advAmount.div(monthly.times(advMonths)) : new Decimal(1);
+        const cur = String(profile.currency_code ?? 'XCG');
+        const lines = ((profile.lines ?? []) as Array<Record<string, unknown>>).map((l) => {
+          const unit = new Decimal(String((l.unit_cost as { amount?: string } | undefined)?.amount ?? '0'));
+          return {
+            type: 0,
+            name: l.name ?? 'GPS Monthly Fee',
+            description: `${l.description ? `${String(l.description)} – ` : ''}${advMonths} month${advMonths > 1 ? 's' : ''} paid in advance (${monLabel(next)} – ${monLabel(through)})`,
+            qty: new Decimal(String(l.qty ?? '1')).times(advMonths).toString(),
+            unit_cost: { amount: factor.minus(1).abs().lt(0.0001) ? unit.toFixed(2) : unit.times(factor).toDecimalPlaces(2).toFixed(2), code: cur },
+            taxName1: l.taxName1 ?? null, taxAmount1: l.taxAmount1 ?? null,
+            taxName2: l.taxName2 ?? null, taxAmount2: l.taxAmount2 ?? null,
+          };
+        });
+        if (!lines.length) throw new Error('recurring invoice has no lines');
+        posting = true;
+        const inv = await freshbooksService.createInvoice({
+          customerId: at, date: curacaoToday(), currencyCode: cur,
+          poNumber: String(profile.po_number ?? `CLIENT ID: AT-${at}`), lines,
+        });
+        const total = inv.total && inv.total.gt(0) ? inv.total : advAmount;
+        const pid = await freshbooksService.createPayment({
+          invoiceId: inv.id, amount: total.toFixed(2), currencyCode: cur, date: row.txn_date,
+          type: row.kind === 'office' ? (row.method === 'swipe' ? 'Credit Card' : 'Cash') : undefined,
+          note: `${row.kind === 'office' ? 'Office' : 'Bank import'} ${marker} | ${advMonths} months in advance | by ${user ?? '?'}`,
+        });
+        posting = false;
+        created.push(pid);
+        createdInfo.push({ id: pid, invoiceId: inv.id, amount: total.toFixed(2), currency: cur, paidAt: new Date(`${row.txn_date}T12:00:00Z`) });
+        prepaidInfo = { paymentId: pid, months: advMonths, through };
+        advText = ` · ${advMonths} months in advance: invoice ${inv.number ?? inv.id} (${total.toFixed(2)}, ${monLabel(next)} – ${monLabel(through)})`;
+        if (total.minus(advAmount).abs().gt(0.009)) advText += ` [invoice total differs from ${advAmount.toFixed(2)} by rounding]`;
+        let moved: string | null = null;
+        try {
+          moved = await freshbooksService.setProfileNextDate(String(profile.id ?? profile.profileid), newNext);
+        } catch (e) {
+          logger.warn({ err: (e as Error).message, at }, 'bank.advance.profile-move-failed');
+        }
+        advText += moved === newNext
+          ? ` · next monthly invoice moved to ${newNext}`
+          : ` · ⚠ next monthly invoice NOT moved: set it by hand in FreshBooks to ${newNext}`;
+      }
+      bookedText = `${booked.length ? `Booked ${booked.join(' + ')}` : 'Open invoices: nothing'}${advText}`;
       if (remaining.gt(0)) bookedText += ` · ${remaining.toFixed(2)} NOT booked (no more open invoices)`;
     }
 
@@ -465,10 +553,10 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
             amount: c.amount, currency: c.currency, paidAt: c.paidAt, note: marker,
           });
         }
-        const months = Math.round(Number(opts.months ?? row.months ?? 1));
-        if (months > 1) {
+        if (prepaidInfo) {
           await setPrepaidMonths({
-            paymentIds: created, clientId: local.id, months, source: row.kind ?? 'bank', user,
+            paymentIds: [prepaidInfo.paymentId], clientId: local.id, months: prepaidInfo.months,
+            source: row.kind ?? 'bank', user, throughDate: prepaidInfo.through,
           });
         }
         await evaluateAndApply({ clientId: local.id, trigger: 'MANUAL' });
@@ -611,6 +699,7 @@ export type OfficeClient = {
   monthlyFee: string | null;
   openInvoices: Array<{ number: string | null; id: string; balance: string; date: string | null }>;
   openTotal: string;
+  recurring: { count: number; amount: string | null; next: string | null };
 };
 
 /** AT-number, invoice number or ABC Track login e-mail → client + open invoices. */
@@ -658,6 +747,10 @@ export async function officeLookup(q: string): Promise<OfficeClient | null> {
     freq.set(k, (freq.get(k) ?? 0) + 1);
   }
   const fee = [...freq.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+  const profs = (await freshbooksService.listInvoiceProfilesForClient(at).catch(() => [])).filter(
+    (p) => String(p.frequency) === 'm',
+  );
+  const prof = profs.length === 1 ? profs[0]! : null;
   const name =
     [f.organization, [f.fname, f.lname].filter(Boolean).join(' ')]
       .map((x) => (x ? String(x).trim() : ''))
@@ -677,6 +770,11 @@ export async function officeLookup(q: string): Promise<OfficeClient | null> {
       date: i.issuedDate ? i.issuedDate.toISOString().slice(0, 10) : null,
     })),
     openTotal: open.reduce((t, i) => t.plus(i.balance), new Decimal(0)).toFixed(2),
+    recurring: {
+      count: profs.length,
+      amount: prof ? String((prof.amount as { amount?: string } | undefined)?.amount ?? '') || null : null,
+      next: prof ? String(prof.create_date ?? '') || null : null,
+    },
   };
 }
 
@@ -688,23 +786,27 @@ export async function officePay(args: {
   user?: string;
   invoiceNumber?: string | null;
   months?: number;
+  advance?: number | string;
   note?: string;
 }): Promise<BankRow> {
   await ensureTable();
   const amount = toMoney(args.amount);
+  const advance = args.advance != null && args.advance !== '' ? toMoney(args.advance) : null;
   if (!amount || amount.lte(0)) throw Object.assign(new Error('Amount must be more than 0'), { status: 400 });
   if (!/^\d{3,10}$/.test(String(args.at))) throw Object.assign(new Error('Bad AT-number'), { status: 400 });
   const method = args.method === 'swipe' ? 'swipe' : 'cash';
   const fp = crypto.createHash('sha256').update(`office|${crypto.randomUUID()}`).digest('hex');
-  const months = args.months && args.months > 1 ? Math.min(Math.round(args.months), 36) : null;
+  const months = args.months && args.months >= 1 && advance && advance.gt(0) ? Math.min(Math.round(args.months), 36) : null;
+  if (advance && amount && advance.gt(amount)) throw Object.assign(new Error('Advance is more than the amount'), { status: 400 });
   await prisma.$executeRawUnsafe(
     `INSERT INTO bank_transactions
        (fingerprint, bank, txn_date, amount, currency, name, description, reference, at_number, status,
-        imported_by, kind, method, months, invoice_number)
-     VALUES ($1,$2,$3::date,$4::numeric,'XCG',NULL,$5,NULL,$6,'NEW',$7,'office',$8,$9,$10)`,
+        imported_by, kind, method, months, invoice_number, advance_amount)
+     VALUES ($1,$2,$3::date,$4::numeric,'XCG',NULL,$5,NULL,$6,'NEW',$7,'office',$8,$9,$10,$11::numeric)`,
     fp, `office ${method}`, curacaoToday(), amount.toFixed(2),
     `${method === 'cash' ? 'Cash' : 'Swipe'} payment at the office${args.note ? ` – ${String(args.note).slice(0, 120)}` : ''}`,
     String(args.at), args.user ?? null, method, months, args.invoiceNumber ?? null,
+    months && advance ? advance.toFixed(2) : null,
   );
   // An office payment is new by definition: no "possible double" stop.
   return processRow(fp, args.user, { force: true, confirmOld: true, months: months ?? undefined });

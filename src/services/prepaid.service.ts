@@ -33,6 +33,9 @@ export function ensurePrepaidTable(): Promise<void> {
            created_at  timestamptz NOT NULL DEFAULT now()
          )`,
       )
+      .then(() =>
+        prisma.$executeRawUnsafe(`ALTER TABLE payment_prepaid ADD COLUMN IF NOT EXISTS through_date date`),
+      )
       .then(() => undefined)
       .catch((err) => {
         ready = null;
@@ -48,16 +51,19 @@ export async function setPrepaidMonths(args: {
   months: number;
   source: string;
   user?: string | null;
+  /** Issue date of the LAST monthly invoice this payment replaces (access = 10th of the month after). */
+  throughDate?: string | null;
 }): Promise<void> {
   const months = Math.round(args.months);
-  if (!args.paymentIds.length || !(months > 1 && months <= 36)) return;
+  if (!args.paymentIds.length || !(months >= 1 && months <= 36)) return;
   await ensurePrepaidTable();
   for (const id of args.paymentIds) {
     await prisma.$executeRawUnsafe(
-      `INSERT INTO payment_prepaid (freshbooks_payment_id, client_id, months, source, set_by)
-       VALUES ($1,$2,$3,$4,$5)
-       ON CONFLICT (freshbooks_payment_id) DO UPDATE SET months=EXCLUDED.months, set_by=EXCLUDED.set_by`,
-      String(id), args.clientId, months, args.source, args.user ?? null,
+      `INSERT INTO payment_prepaid (freshbooks_payment_id, client_id, months, source, set_by, through_date)
+       VALUES ($1,$2,$3,$4,$5,$6::date)
+       ON CONFLICT (freshbooks_payment_id) DO UPDATE SET months=EXCLUDED.months, set_by=EXCLUDED.set_by,
+         through_date=EXCLUDED.through_date`,
+      String(id), args.clientId, months, args.source, args.user ?? null, args.throughDate ?? null,
     );
   }
 }
@@ -68,7 +74,8 @@ export async function accessAnchor(clientId: string, lastPaymentAt: Date | null)
   try {
     await ensurePrepaidTable();
     rows = await prisma.$queryRawUnsafe<Array<{ anchor: Date | null }>>(
-      `SELECT MAX(pl."effectivePaidAt" + make_interval(months => pp.months - 1)) AS anchor
+      `SELECT MAX(COALESCE((pp.through_date + time '12:00') AT TIME ZONE 'UTC',
+                          pl."effectivePaidAt" + make_interval(months => pp.months - 1))) AS anchor
          FROM payment_prepaid pp
          JOIN payment_logs pl
            ON pl."freshbooksPaymentId" = pp.freshbooks_payment_id

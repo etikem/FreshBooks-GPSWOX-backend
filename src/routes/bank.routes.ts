@@ -106,6 +106,7 @@ bankRouter.post('/office/pay', async (req, res, next) => {
         user: b.user ? String(b.user) : undefined,
         invoiceNumber: b.invoiceNumber ? String(b.invoiceNumber) : null,
         months: Number(b.months ?? 0) || undefined,
+        advance: b.advance ?? undefined,
         note: b.note ? String(b.note) : undefined,
       }),
     });
