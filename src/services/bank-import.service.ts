@@ -408,7 +408,7 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
         );
       }
       profile = await freshbooksService.getInvoiceProfile(String(profs[0]!.id ?? profs[0]!.profileid));
-      if (!profile || !/^\d{4}-\d{2}-\d{2}$/.test(String(profile.create_date ?? ''))) {
+      if (!profile || !/^\d{4}-\d{2}-\d{2}$/.test(String(profile.next_issue_date ?? ''))) {
         return finish(fp, 'FAILED', `Could not read the recurring invoice of AT-${at}. Nothing booked.`, { clientName });
       }
     }
@@ -489,7 +489,7 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
       // recurring invoice × N), paid in full, recurring next date moved N months.
       let advText = '';
       if (profile) {
-        const next = String(profile.create_date);
+        const next = String(profile.next_issue_date);
         const through = addMonthsIso(next, advMonths - 1);
         const newNext = addMonthsIso(next, advMonths);
         const monthly = new Decimal(String((profile.amount as { amount?: string } | undefined)?.amount ?? '0'));
@@ -773,7 +773,7 @@ export async function officeLookup(q: string): Promise<OfficeClient | null> {
     recurring: {
       count: profs.length,
       amount: prof ? String((prof.amount as { amount?: string } | undefined)?.amount ?? '') || null : null,
-      next: prof ? String(prof.create_date ?? '') || null : null,
+      next: prof ? String(prof.next_issue_date ?? '') || null : null,
     },
   };
 }

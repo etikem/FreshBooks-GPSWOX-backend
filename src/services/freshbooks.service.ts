@@ -308,31 +308,18 @@ export class FreshBooksService {
     return String(id);
   }
 
-  /**
-   * Active monthly recurring profiles ("invoice profiles") of one client.
-   * The FreshBooks list ignores the customer filter, so we page through all
-   * profiles (a few hundred) and filter here; cached for 5 minutes.
-   */
-  private profileCache: { at: number; rows: Record<string, unknown>[] } | null = null;
+  /** Active recurring profiles ("invoice profiles") of one client, with next_issue_date. */
   async listInvoiceProfilesForClient(customerId: string): Promise<Record<string, unknown>[]> {
-    if (!this.profileCache || Date.now() - this.profileCache.at > 5 * 60000) {
-      const rows: Record<string, unknown>[] = [];
-      for (let page = 1; page <= 50; page++) {
-        let res;
-        try {
-          res = await this.http.get(`/accounting/account/${this.accountId}/invoice_profiles/invoice_profiles`, {
-            params: { per_page: 100, page },
-          });
-        } catch (err) {
-          throw rewriteAuthError(err);
-        }
-        const result = res.data?.response?.result ?? {};
-        rows.push(...((result.invoice_profiles ?? []) as Record<string, unknown>[]));
-        if (page >= Number(result.pages ?? 1)) break;
-      }
-      this.profileCache = { at: Date.now(), rows };
+    let res;
+    try {
+      res = await this.http.get(`/accounting/account/${this.accountId}/invoice_profiles/invoice_profiles`, {
+        params: { 'search[clientid]': customerId, per_page: 100, include: ['next_issue_date'] },
+      });
+    } catch (err) {
+      throw rewriteAuthError(err);
     }
-    return this.profileCache.rows.filter(
+    const rows = (res.data?.response?.result?.invoice_profiles ?? []) as Record<string, unknown>[];
+    return rows.filter(
       (p) => String(p.customerid) === String(customerId) && Number(p.vis_state ?? 0) === 0 && !p.disable,
     );
   }
@@ -342,7 +329,7 @@ export class FreshBooksService {
     try {
       res = await this.http.get(
         `/accounting/account/${this.accountId}/invoice_profiles/invoice_profiles/${profileId}`,
-        { params: { include: ['lines'] } },
+        { params: { include: ['lines', 'next_issue_date'] } },
       );
     } catch (err) {
       throw rewriteAuthError(err);
@@ -350,7 +337,11 @@ export class FreshBooksService {
     return (res.data?.response?.result?.invoice_profile ?? null) as Record<string, unknown> | null;
   }
 
-  /** Move the next issue date of a recurring profile (FreshBooks field create_date). */
+  /**
+   * Move the next issue date of a recurring profile. FreshBooks schedules from
+   * create_date, so setting it to the wanted date makes that the next issue
+   * date (verified: returns the next_issue_date read back afterwards).
+   */
   async setProfileNextDate(profileId: string, date: string): Promise<string | null> {
     try {
       await this.http.put(
@@ -361,9 +352,8 @@ export class FreshBooksService {
     } catch (err) {
       throw rewriteAuthError(err);
     }
-    this.profileCache = null;
     const after = await this.getInvoiceProfile(profileId);
-    return after ? String(after.create_date ?? '') : null;
+    return after ? String(after.next_issue_date ?? '') : null;
   }
 
   /** Create an invoice (marked as sent, no e-mail). Never auto-retried. */
