@@ -101,6 +101,11 @@ function ensureTable(): Promise<void> {
       await prisma.$executeRawUnsafe(
         `CREATE INDEX IF NOT EXISTS bank_transactions_imported_at_idx ON bank_transactions (imported_at DESC)`,
       );
+      // Start date per bank ('*' = all banks): lines before it were booked by hand
+      // before the Bank Import page existed and can never be processed here.
+      await prisma.$executeRawUnsafe(
+        `CREATE TABLE IF NOT EXISTS bank_start (bank text PRIMARY KEY, start_date date NOT NULL, set_by text, set_at timestamptz NOT NULL DEFAULT now())`,
+      );
       // v2 (Dec 2026): invoice-number recognition, office payments, prepaid
       // months, "Notify client". Additive columns only.
       for (const col of [
@@ -341,6 +346,17 @@ async function finish(fp: string, status: BankRow['status'], result: string, ext
 
 export type ProcessOpts = { force?: boolean; confirmOld?: boolean; months?: number };
 
+/** { '*': 'YYYY-MM-DD', mcb: 'YYYY-MM-DD', ... } */
+export async function startDates(): Promise<Record<string, string>> {
+  await ensureTable();
+  const rows = await prisma.$queryRawUnsafe<Array<{ bank: string; d: string }>>(
+    `SELECT bank, to_char(start_date,'YYYY-MM-DD') AS d FROM bank_start`,
+  );
+  const out: Record<string, string> = {};
+  for (const r of rows) out[r.bank] = r.d;
+  return out;
+}
+
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 /** "2027-01-01" + 6 → "2027-07-01" (day kept, clamped to month end). */
 export function addMonthsIso(iso: string, n: number): string {
@@ -361,6 +377,18 @@ export function serviceMonth(d: Date | null): string | null {
 export async function processRow(fp: string, user?: string, opts: ProcessOpts = {}): Promise<BankRow> {
   await ensureTable();
   const force = opts.force === true;
+  {
+    const cur = await prisma.$queryRawUnsafe<Array<{ before: boolean }>>(
+      `SELECT (t.kind <> 'office' AND t.txn_date < COALESCE(
+                 (SELECT start_date FROM bank_start s WHERE s.bank = t.bank),
+                 (SELECT start_date FROM bank_start s WHERE s.bank = '*'))) AS before
+         FROM bank_transactions t WHERE t.fingerprint=$1`,
+      fp,
+    );
+    if (cur[0]?.before) {
+      throw Object.assign(new Error('Before the start date: this payment was booked by hand. Nothing done.'), { status: 409, code: 'BEFORE_START' });
+    }
+  }
   // Payments older than 30 days: only after an explicit confirmation.
   if (!opts.confirmOld) {
     const cur = await prisma.$queryRawUnsafe<Array<{ old: boolean; kind: string }>>(

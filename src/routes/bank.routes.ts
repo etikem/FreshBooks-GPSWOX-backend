@@ -5,7 +5,7 @@
 import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import { env } from '../config/env';
-import { importRows, processRow, recentRows, notifyRow, officeLookup, officePay, assignAt } from '../services/bank-import.service';
+import { importRows, processRow, recentRows, notifyRow, officeLookup, officePay, assignAt, startDates } from '../services/bank-import.service';
 
 export const bankRouter = Router();
 
@@ -34,7 +34,7 @@ bankRouter.post('/import', async (req, res, next) => {
       res.status(400).json({ error: 'rows must be an array (1-3000)' });
       return;
     }
-    res.json(await importRows({ bank: String(bank ?? 'bank'), fileName, user, rows }));
+    res.json({ ...(await importRows({ bank: String(bank ?? 'bank'), fileName, user, rows })), starts: await startDates() });
   } catch (err) {
     next(err);
   }
@@ -139,7 +139,7 @@ bankRouter.post('/office/pay', async (req, res, next) => {
 
 bankRouter.get('/recent', async (req, res, next) => {
   try {
-    res.json({ rows: await recentRows(Number(req.query.limit ?? 300)) });
+    res.json({ rows: await recentRows(Number(req.query.limit ?? 300)), starts: await startDates() });
   } catch (err) {
     next(err);
   }
