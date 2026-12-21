@@ -50,7 +50,7 @@ export type BankRow = {
   description: string | null;
   reference: string | null;
   at_number: string | null;
-  status: 'NEW' | 'UNRECOGNIZED' | 'PROCESSING' | 'APPLIED' | 'FAILED' | 'CHECK';
+  status: 'NEW' | 'UNRECOGNIZED' | 'PROCESSING' | 'APPLIED' | 'FAILED' | 'CHECK' | 'ALREADY';
   result: string | null;
   client_name: string | null;
   abc_expires_at: string | null;
@@ -69,7 +69,16 @@ export type BankRow = {
   imported_at: string;
   processed_at: string | null;
   import_count: number;
+  hidden_at: string | null;
+  hidden_by: string | null;
+  hidden_reason: string | null;
+  restored_at: string | null;
+  restored_by: string | null;
+  fb_done_at: string | null;
+  fb_done_by: string | null;
 };
+
+const ALREADY_TEXT = 'No outstanding balance in FreshBooks. No booking required.';
 
 let tableReady: Promise<void> | null = null;
 function ensureTable(): Promise<void> {
@@ -119,9 +128,27 @@ function ensureTable(): Promise<void> {
         'rechecked_at timestamptz',
         'advance_amount numeric(14,2)',
         'txn_id text',
+        // Dec 21: hide a line from the page (display only, never touches the
+        // payment or FreshBooks) + "already paid in FreshBooks" info.
+        'hidden_at timestamptz',
+        'hidden_by text',
+        'hidden_reason text',
+        'restored_at timestamptz',
+        'restored_by text',
+        'fb_done_at timestamptz',
+        'fb_done_by text',
       ]) {
         await prisma.$executeRawUnsafe(`ALTER TABLE bank_transactions ADD COLUMN IF NOT EXISTS ${col}`);
       }
+      // Audit trail of hide / restore (who, when, why). Never deleted.
+      await prisma.$executeRawUnsafe(
+        `CREATE TABLE IF NOT EXISTS bank_hide_log (id bigserial PRIMARY KEY, fingerprint text NOT NULL, action text NOT NULL, by_user text, reason text, at timestamptz NOT NULL DEFAULT now())`,
+      );
+      // Lines that said "No open invoice" = nothing left to pay in FreshBooks
+      // (booked by hand there) -> shown as "Already processed".
+      await prisma.$executeRawUnsafe(
+        `UPDATE bank_transactions SET status='ALREADY', result='${ALREADY_TEXT}' WHERE status='FAILED' AND kind <> 'office' AND result LIKE 'No open invoice for AT-%'`,
+      );
     })().catch((err) => {
       tableReady = null;
       throw err;
@@ -211,6 +238,9 @@ function serialize(r: Record<string, unknown>): BankRow {
     amount: new Decimal(String(r.amount)).toFixed(2),
     abc_expires_at: d(r.abc_expires_at),
     notified_at: d(r.notified_at),
+    hidden_at: d(r.hidden_at),
+    restored_at: d(r.restored_at),
+    fb_done_at: d(r.fb_done_at),
     months: r.months == null ? null : Number(r.months),
     advance_amount: r.advance_amount == null ? null : new Decimal(String(r.advance_amount)).toFixed(2),
     imported_at: d(r.imported_at) as string,
@@ -496,8 +526,32 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
         if (k > 0) invoices.unshift(...invoices.splice(k, 1));
       }
       const openPart = profile ? amount.minus(advAmount) : amount;
-      if (!invoices.length && openPart.gt(0)) {
+      if (!invoices.length && openPart.gt(0) && row.kind === 'office') {
         return finish(fp, 'FAILED', `No open invoice for AT-${at}. Nothing was booked.`, { clientName });
+      }
+      if (!invoices.length && openPart.gt(0)) {
+        // Nothing left to pay in FreshBooks: it was booked there by hand.
+        // Find that payment (same amount near this date, else the latest one)
+        // to show when. FreshBooks does not store which employee entered it.
+        const txnMs = new Date(`${row.txn_date}T12:00:00Z`).getTime();
+        const near = payments
+          .filter((p) => p.paidAt && Math.abs(p.paidAt.getTime() - txnMs) <= 20 * 86400000)
+          .sort((a, b) => Number(!!b.amount?.equals(amount)) - Number(!!a.amount?.equals(amount))
+            || (b.paidAt!.getTime() - a.paidAt!.getTime()));
+        const hit = near[0];
+        let doneAt: Date | null = null;
+        if (hit) {
+          // "updated" is FreshBooks server time (US Eastern, UTC-5 in winter).
+          const u = String(hit.raw.updated ?? '');
+          const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/.exec(u);
+          doneAt = m ? new Date(`${m[1]}T${m[2]}-05:00`) : hit.paidAt;
+        }
+        const out = await finish(fp, 'ALREADY', ALREADY_TEXT, { clientName });
+        const upd = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+          `UPDATE bank_transactions SET fb_done_at=$2, fb_done_by=$3 WHERE fingerprint=$1 RETURNING *`,
+          fp, doneAt, hit ? 'unknown' : null,
+        );
+        return upd.length ? serialize(upd[0]!) : out;
       }
       let remaining = openPart;
       const booked: string[] = [];
@@ -885,4 +939,36 @@ export async function assignAt(fp: string, atIn: string, user?: string): Promise
   if (!upd.length) throw Object.assign(new Error('This payment is already processed'), { status: 409 });
   logger.info({ fp, at, user }, 'bank.assign-at');
   return serialize(upd[0]!);
+}
+
+/** Hide a line from the Bank page (display only). Keeps an audit trail. */
+export async function hideRow(fp: string, reasonIn: string, user?: string): Promise<BankRow> {
+  await ensureTable();
+  const reason = String(reasonIn ?? '').trim().slice(0, 500);
+  if (reason.length < 3) throw Object.assign(new Error('Please write the reason'), { status: 400 });
+  const rows = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+    `UPDATE bank_transactions SET hidden_at=now(), hidden_by=$2, hidden_reason=$3
+      WHERE fingerprint=$1 AND hidden_at IS NULL AND status <> 'PROCESSING' RETURNING *`,
+    fp, user ?? null, reason,
+  );
+  if (!rows.length) throw Object.assign(new Error('Transaction not found or already hidden'), { status: 409 });
+  await prisma.$executeRawUnsafe(
+    `INSERT INTO bank_hide_log (fingerprint, action, by_user, reason) VALUES ($1,'HIDE',$2,$3)`, fp, user ?? null, reason,
+  );
+  return serialize(rows[0]!);
+}
+
+/** Show a hidden line again. Keeps an audit trail. */
+export async function unhideRow(fp: string, user?: string): Promise<BankRow> {
+  await ensureTable();
+  const rows = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+    `UPDATE bank_transactions SET hidden_at=NULL, restored_at=now(), restored_by=$2
+      WHERE fingerprint=$1 AND hidden_at IS NOT NULL RETURNING *`,
+    fp, user ?? null,
+  );
+  if (!rows.length) throw Object.assign(new Error('Transaction not found or not hidden'), { status: 409 });
+  await prisma.$executeRawUnsafe(
+    `INSERT INTO bank_hide_log (fingerprint, action, by_user, reason) VALUES ($1,'RESTORE',$2,NULL)`, fp, user ?? null,
+  );
+  return serialize(rows[0]!);
 }

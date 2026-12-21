@@ -5,7 +5,7 @@
 import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import { env } from '../config/env';
-import { importRows, processRow, recentRows, notifyRow, officeLookup, officePay, assignAt, startDates } from '../services/bank-import.service';
+import { importRows, processRow, recentRows, notifyRow, officeLookup, officePay, assignAt, startDates, hideRow, unhideRow } from '../services/bank-import.service';
 
 export const bankRouter = Router();
 
@@ -99,6 +99,24 @@ bankRouter.post('/assign', async (req, res, next) => {
       return;
     }
     res.json({ row: await assignAt(fp, String(req.body?.at ?? ''), req.body?.user ? String(req.body.user) : undefined) });
+  } catch (err) {
+    sendErr(res, next, err);
+  }
+});
+
+bankRouter.post('/hide', async (req, res, next) => {
+  try {
+    const fp = String(req.body?.fingerprint ?? '');
+    if (!/^[a-f0-9]{64}$/.test(fp)) {
+      res.status(400).json({ error: 'bad fingerprint' });
+      return;
+    }
+    const user = req.body?.user ? String(req.body.user) : undefined;
+    res.json({
+      row: req.body?.restore === true
+        ? await unhideRow(fp, user)
+        : await hideRow(fp, String(req.body?.reason ?? ''), user),
+    });
   } catch (err) {
     sendErr(res, next, err);
   }
