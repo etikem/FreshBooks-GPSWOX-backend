@@ -703,6 +703,14 @@ function niceDate(d: Date): string {
   return `${c.getUTCDate()} ${MONTHS[c.getUTCMonth()]} ${c.getUTCFullYear()}`;
 }
 
+// WhatsApp templates with the message in Papiamentu first, then English (8 variables).
+const BILINGUAL_TEMPLATES = new Set(['HXb9afb704b6dbc319d2b3280ac2032af7']);
+function dmyDate(d: Date): string {
+  const c = new Date(d.getTime() - 4 * 3600000);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(c.getUTCDate())}-${p(c.getUTCMonth() + 1)}-${c.getUTCFullYear()}`;
+}
+
 export async function notifyRow(fp: string, user?: string): Promise<BankRow> {
   await ensureTable();
   const cur = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
@@ -755,7 +763,13 @@ export async function notifyRow(fp: string, user?: string): Promise<BankRow> {
     From: `whatsapp:${from}`,
     To: `whatsapp:${phone}`,
     ContentSid: template,
-    ContentVariables: JSON.stringify({ '1': name, '2': row.amount, '3': invoices, '4': expiry }),
+    ContentVariables: JSON.stringify(
+      BILINGUAL_TEMPLATES.has(template) || process.env.PAYMENT_NOTICE_VARS === '8'
+        // Papiamentu (1-4, date as DD-MM-YYYY) + English (5-8)
+        ? { '1': name, '2': row.amount, '3': invoices, '4': dmyDate(new Date(row.abc_expires_at!)),
+            '5': name, '6': row.amount, '7': invoices, '8': expiry }
+        : { '1': name, '2': row.amount, '3': invoices, '4': expiry },
+    ),
   });
   let result: string;
   let ok = false;
