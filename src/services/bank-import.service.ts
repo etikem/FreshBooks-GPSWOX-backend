@@ -144,11 +144,7 @@ function ensureTable(): Promise<void> {
       await prisma.$executeRawUnsafe(
         `CREATE TABLE IF NOT EXISTS bank_hide_log (id bigserial PRIMARY KEY, fingerprint text NOT NULL, action text NOT NULL, by_user text, reason text, at timestamptz NOT NULL DEFAULT now())`,
       );
-      // Lines that said "No open invoice" = nothing left to pay in FreshBooks
-      // (booked by hand there) -> shown as "Already processed".
-      await prisma.$executeRawUnsafe(
-        `UPDATE bank_transactions SET status='ALREADY', result='${ALREADY_TEXT}' WHERE status='FAILED' AND kind <> 'office' AND result LIKE 'No open invoice for AT-%'`,
-      );
+
     })().catch((err) => {
       tableReady = null;
       throw err;
@@ -530,26 +526,29 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
         return finish(fp, 'FAILED', `No open invoice for AT-${at}. Nothing was booked.`, { clientName });
       }
       if (!invoices.length && openPart.gt(0)) {
-        // Nothing left to pay in FreshBooks: it was booked there by hand.
-        // Find that payment (same amount near this date, else the latest one)
-        // to show when. FreshBooks does not store which employee entered it.
+        // Nothing open in FreshBooks. Only "Already processed" when FreshBooks
+        // really has THIS payment (same amount, dated within 7 days, booked by
+        // hand). Otherwise it is not in FreshBooks at all (e.g. next month paid
+        // early): say so and keep it open to book later.
         const txnMs = new Date(`${row.txn_date}T12:00:00Z`).getTime();
-        const near = payments
-          .filter((p) => p.paidAt && Math.abs(p.paidAt.getTime() - txnMs) <= 20 * 86400000)
-          .sort((a, b) => Number(!!b.amount?.equals(amount)) - Number(!!a.amount?.equals(amount))
-            || (b.paidAt!.getTime() - a.paidAt!.getTime()));
-        const hit = near[0];
-        let doneAt: Date | null = null;
-        if (hit) {
-          // "updated" is FreshBooks server time (US Eastern, UTC-5 in winter).
-          const u = String(hit.raw.updated ?? '');
-          const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/.exec(u);
-          doneAt = m ? new Date(`${m[1]}T${m[2]}-05:00`) : hit.paidAt;
+        const hit = payments
+          .filter((p) => p.amount?.equals(amount) && p.paidAt && Math.abs(p.paidAt.getTime() - txnMs) <= 7 * 86400000)
+          .sort((a, b) => Math.abs(a.paidAt!.getTime() - txnMs) - Math.abs(b.paidAt!.getTime() - txnMs))[0];
+        if (!hit) {
+          return finish(
+            fp, 'FAILED',
+            `No open invoice for AT-${at}, and this payment is not in FreshBooks either (maybe the next month paid early). Nothing was booked: book it when the new invoice is there, or use "months in advance".`,
+            { clientName },
+          );
         }
-        const out = await finish(fp, 'ALREADY', ALREADY_TEXT, { clientName });
+        // "updated" is FreshBooks server time (US Eastern, UTC-5 in winter).
+        const u = String(hit.raw.updated ?? '');
+        const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/.exec(u);
+        const doneAt = m ? new Date(`${m[1]}T${m[2]}-05:00`) : hit.paidAt;
+        const out = await finish(fp, 'ALREADY', ALREADY_TEXT, { clientName, paymentIds: [hit.id] });
         const upd = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
           `UPDATE bank_transactions SET fb_done_at=$2, fb_done_by=$3 WHERE fingerprint=$1 RETURNING *`,
-          fp, doneAt, hit ? 'unknown' : null,
+          fp, doneAt, 'unknown',
         );
         return upd.length ? serialize(upd[0]!) : out;
       }
