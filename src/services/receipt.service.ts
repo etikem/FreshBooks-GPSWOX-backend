@@ -153,6 +153,8 @@ function paidToUs(ex: Extracted): boolean {
   const extra = (process.env.STORESHINE_ACCOUNTS ?? '').split(',').map((x) => x.replace(/\D/g, '')).filter(Boolean);
   const acc = String(ex.beneficiary_account ?? '').replace(/\D/g, '');
   if (acc && extra.some((a) => acc.endsWith(a) || a.endsWith(acc))) return true;
+  // An account number is printed but it is not one of ours: not paid to us, whatever the name says.
+  if (extra.length && acc.length >= 6) return false;
   if (!ex.beneficiary_name) return true; // many receipts don't print it: the statement check catches the rest
   return /store\s*shine|abc\s*track/i.test(ex.beneficiary_name);
 }
