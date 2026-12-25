@@ -102,11 +102,14 @@ const PROMPT = `This file was sent by a customer of StoreShine B.V. (ABC Track G
 Read it and fill in the fields. Rules:
 - is_payment_receipt: true only if this is a confirmation/receipt of a money transfer or payment made at a bank.
 - amount: the amount transferred, as a number with a dot for decimals (e.g. 53.00). currency: e.g. XCG, ANG, USD, AWG.
-- date: the date the transfer was made, as YYYY-MM-DD.
-- transaction_id: the bank's transaction / reference / confirmation number of this transfer, exactly as printed.
+- date: the date the transfer was made (Payment Date / Transaction Date), as YYYY-MM-DD. Curaçao bank receipts write dates
+  as day/month/year (DD/MM/YY): "12/10/26" = 2026-10-12. Ignore "Generated at" / print timestamps (those can be month/day).
+- transaction_id: the bank's transaction / reference / confirmation number of this transfer, exactly as printed
+  (on MCB "Cyber Receipts" this is the "Cyber Receipt Reference").
 - payer_name / payer_account: who paid (from account). beneficiary_name / beneficiary_account / beneficiary_bank: who received it.
 - sender_bank: the bank that made the transfer (e.g. MCB, Banco di Caribe, RBC, Girobank, Orco Bank, Maduro & Curiel's).
-- description: the payment description / remark / omschrijving / reference text the payer typed, exactly as printed.
+- description: the payment description / remark / omschrijving / "Beneficiary Comments" the payer typed, exactly as printed.
+- On MCB receipts the receiver's name is in "Beneficiary's First Name"; the payer is the "Debit Account" (often no name).
 Use null for anything that is not on the document. Never guess.`;
 
 /** Read a receipt (PDF or image) with the AI. */
