@@ -282,7 +282,7 @@ export async function processReceipt(args: {
 }): Promise<ReceiptResult> {
   await ensureReceiptTables();
   const user = args.user ?? 'WhatsApp robot';
-  const waFrom = args.waFrom ? String(args.waFrom).replace(/[^\d+]/g, '') || null : null;
+  const waFrom = args.waFrom ? String(args.waFrom).replace(/\D/g, '') || null : null;
   const receivedAt = args.receivedAt && !Number.isNaN(Date.parse(args.receivedAt)) ? new Date(args.receivedAt) : new Date();
 
   // 1. Store the file (or load the one sent earlier).
