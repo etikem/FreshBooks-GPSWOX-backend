@@ -110,6 +110,8 @@ Read it and fill in the fields. Rules:
 - sender_bank: the bank that made the transfer (e.g. MCB, Banco di Caribe, RBC, Girobank, Orco Bank, Maduro & Curiel's).
 - description: the payment description / remark / omschrijving / "Beneficiary Comments" the payer typed, exactly as printed.
 - On MCB receipts the receiver's name is in "Beneficiary's First Name"; the payer is the "Debit Account" (often no name).
+- beneficiary_bank: if only a Swift code is printed, give the bank name (BDCCCWCU = Banco di Caribe, MCBKCWCU = MCB,
+  RBTTCWCU = RBC, GIROCWCU = Girobank, ORCOCWCU = Orco Bank). "Transfers to MCB Accounts" means the receiver is at MCB.
 Use null for anything that is not on the document. Never guess.`;
 
 /** Read a receipt (PDF or image) with the AI. */
@@ -139,7 +141,7 @@ export function bankKey(s: string | null | undefined): string {
   const b = norm(s);
   if (!b) return 'other';
   if (/\bmcb\b|maduro/.test(b)) return 'mcb';
-  if (/caribe|\bbdc\b/.test(b)) return 'banco di caribe';
+  if (/caribe|\bbdc\b|bdccc/.test(b)) return 'banco di caribe';
   if (/\brbc\b|royal bank/.test(b)) return 'rbc';
   if (/giro/.test(b)) return 'girobank';
   if (/orco/.test(b)) return 'orco';

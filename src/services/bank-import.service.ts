@@ -207,7 +207,7 @@ export function extractInvoiceNumbers(...texts: Array<string | undefined | null>
   const out = new Set<string>();
   for (const t of texts) {
     if (!t) continue;
-    const re = /\b(?:inv(?:oice)?|fact(?:uur|ura)?|factura|faktura|rek(?:ening)?)\.?\s*(?:nr|no|number|#)?\.?\s*[:#\-]?\s*(\d{4,7})\b/gi;
+    const re = /\b(?:inv(?:oice)?|fact(?:uur|ura)?|factura|faktura|rek(?:ening)?)\.?\s*(?:nr|no|nummer|number|num|#)?\.?\s*[:#\-]?\s*(\d{4,7})\b(?![\-/]\d)/gi;
     let m: RegExpExecArray | null;
     while ((m = re.exec(t))) if (m[1]) out.add(m[1].padStart(6, '0'));
     const bare = /(?:^|[^\d])(0\d{5})(?!\d)/g;
