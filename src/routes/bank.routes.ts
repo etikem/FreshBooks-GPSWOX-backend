@@ -6,6 +6,7 @@ import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import { env } from '../config/env';
 import { importRows, processRow, recentRows, notifyRow, officeLookup, officePay, assignAt, startDates, hideRow, unhideRow } from '../services/bank-import.service';
+import { processReceipt, receiptFile, reviewOk, retract, dueDateReply } from '../services/receipt.service';
 
 export const bankRouter = Router();
 
@@ -158,6 +159,74 @@ bankRouter.post('/office/pay', async (req, res, next) => {
 bankRouter.get('/recent', async (req, res, next) => {
   try {
     res.json({ rows: await recentRows(Number(req.query.limit ?? 300)), starts: await startDates() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ─── Dec 25: WhatsApp bank receipts ─────────────────────────────────────────
+
+const FP = /^[a-f0-9]{64}$/;
+
+/** A receipt (PDF / photo, base64) → checks + booking + the reply for the customer. */
+bankRouter.post('/receipt', async (req, res, next) => {
+  try {
+    const b = req.body ?? {};
+    if (!b.receiptId && (typeof b.data !== 'string' || b.data.length < 100)) {
+      res.status(400).json({ error: 'file (base64) missing' });
+      return;
+    }
+    res.json(
+      await processReceipt({
+        data: b.data, mime: b.mime ? String(b.mime) : undefined, fileName: b.fileName ? String(b.fileName).slice(0, 200) : undefined,
+        waFrom: b.waFrom ? String(b.waFrom) : null, receivedAt: b.receivedAt ? String(b.receivedAt) : null,
+        user: b.user ? String(b.user) : undefined, at: b.at ? String(b.at) : null,
+        receiptId: b.receiptId ? String(b.receiptId) : null,
+      }),
+    );
+  } catch (err) {
+    sendErr(res, next, err);
+  }
+});
+
+bankRouter.get('/receipt-file', async (req, res, next) => {
+  try {
+    const id = String(req.query.id ?? '');
+    if (!/^\d+$/.test(id)) {
+      res.status(400).json({ error: 'bad id' });
+      return;
+    }
+    const f = await receiptFile(id);
+    if (!f) {
+      res.status(404).json({ error: 'not found' });
+      return;
+    }
+    res.json(f);
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** "Review required" line: action ok (Process done) or retract. */
+bankRouter.post('/review', async (req, res, next) => {
+  try {
+    const fp = String(req.body?.fingerprint ?? '');
+    if (!FP.test(fp)) {
+      res.status(400).json({ error: 'bad fingerprint' });
+      return;
+    }
+    const user = req.body?.user ? String(req.body.user) : undefined;
+    const note = String(req.body?.note ?? '').slice(0, 500);
+    res.json({ row: req.body?.action === 'retract' ? await retract(fp, user, note) : await reviewOk(fp, user, note) });
+  } catch (err) {
+    sendErr(res, next, err);
+  }
+});
+
+/** Customer sent only an AT-number: the reply with the due date (null = unknown AT). */
+bankRouter.post('/due-date', async (req, res, next) => {
+  try {
+    res.json({ reply: await dueDateReply(String(req.body?.at ?? '')) });
   } catch (err) {
     next(err);
   }

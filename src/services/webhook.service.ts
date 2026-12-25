@@ -21,7 +21,7 @@ import { accessAnchor } from './prepaid.service';
  * onto the Client row so the decision engine and cron sweep don't need a
  * subquery for every read.
  */
-async function refreshLastPaymentAt(clientId: string): Promise<void> {
+export async function refreshLastPaymentAt(clientId: string): Promise<void> {
   // Access is driven by effectivePaidAt (back-dating adjusted), not the raw
   // audit paidAt. Fall back to paidAt for any legacy row that predates the
   // effectivePaidAt column being populated.

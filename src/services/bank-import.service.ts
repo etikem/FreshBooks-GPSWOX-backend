@@ -50,7 +50,7 @@ export type BankRow = {
   description: string | null;
   reference: string | null;
   at_number: string | null;
-  status: 'NEW' | 'UNRECOGNIZED' | 'PROCESSING' | 'APPLIED' | 'FAILED' | 'CHECK' | 'ALREADY';
+  status: 'NEW' | 'UNRECOGNIZED' | 'PROCESSING' | 'APPLIED' | 'FAILED' | 'CHECK' | 'ALREADY' | 'RETRACTED';
   result: string | null;
   client_name: string | null;
   abc_expires_at: string | null;
@@ -76,12 +76,24 @@ export type BankRow = {
   restored_by: string | null;
   fb_done_at: string | null;
   fb_done_by: string | null;
+  // Dec 25: payments sent by the customer as a bank receipt (PDF) on WhatsApp.
+  source: string | null; // 'receipt' | null
+  wa_from: string | null;
+  wa_received_at: string | null;
+  receipt_id: string | null;
+  confirm_state: string | null; // PENDING | AUTO_OK | REVIEW | REVIEW_OK | RETRACTED
+  review_note: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  matched_fp: string | null;
+  retracted_by: string | null;
+  retracted_at: string | null;
 };
 
 const ALREADY_TEXT = 'No outstanding balance in FreshBooks. No booking required.';
 
 let tableReady: Promise<void> | null = null;
-function ensureTable(): Promise<void> {
+export function ensureTable(): Promise<void> {
   if (!tableReady) {
     tableReady = (async () => {
       await prisma.$executeRawUnsafe(`
@@ -137,9 +149,25 @@ function ensureTable(): Promise<void> {
         'restored_by text',
         'fb_done_at timestamptz',
         'fb_done_by text',
+        // Dec 25: WhatsApp bank receipts (PDF) processed automatically.
+        'source text',
+        'wa_from text',
+        'wa_received_at timestamptz',
+        'receipt_id text',
+        'confirm_state text',
+        'review_note text',
+        'reviewed_by text',
+        'reviewed_at timestamptz',
+        'matched_fp text',
+        'retracted_by text',
+        'retracted_at timestamptz',
       ]) {
         await prisma.$executeRawUnsafe(`ALTER TABLE bank_transactions ADD COLUMN IF NOT EXISTS ${col}`);
       }
+      // Dec 25: a statement line that confirmed a WhatsApp receipt line points to it.
+      await prisma.$executeRawUnsafe(
+        `CREATE TABLE IF NOT EXISTS bank_fp_alias (fingerprint text PRIMARY KEY, target text NOT NULL, at timestamptz NOT NULL DEFAULT now())`,
+      );
       // Audit trail of hide / restore (who, when, why). Never deleted.
       await prisma.$executeRawUnsafe(
         `CREATE TABLE IF NOT EXISTS bank_hide_log (id bigserial PRIMARY KEY, fingerprint text NOT NULL, action text NOT NULL, by_user text, reason text, at timestamptz NOT NULL DEFAULT now())`,
@@ -153,7 +181,7 @@ function ensureTable(): Promise<void> {
   return tableReady;
 }
 
-const norm = (s: unknown) =>
+export const norm = (s: unknown) =>
   String(s ?? '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -189,7 +217,7 @@ export function extractInvoiceNumbers(...texts: Array<string | undefined | null>
 }
 
 /** Invoice number → FreshBooks client id, from the local invoice cache. */
-async function clientForInvoiceNumber(nums: string[]): Promise<{ at: string; invoice: string } | null> {
+export async function clientForInvoiceNumber(nums: string[]): Promise<{ at: string; invoice: string } | null> {
   for (const n of nums) {
     const rows = await prisma.$queryRawUnsafe<Array<{ fb: string; num: string }>>(
       `SELECT c."freshbooksClientId" AS fb, i."invoiceNumber" AS num
@@ -209,7 +237,7 @@ export function curacaoToday(): string {
   return new Date(Date.now() - 4 * 3600000).toISOString().slice(0, 10);
 }
 
-function toMoney(v: number | string): Decimal | null {
+export function toMoney(v: number | string): Decimal | null {
   if (typeof v === 'number') return Number.isFinite(v) ? new Decimal(v).toDecimalPlaces(2) : null;
   let s = String(v ?? '').trim().replace(/[^\d,.\-]/g, '');
   if (!s) return null;
@@ -226,7 +254,7 @@ function toMoney(v: number | string): Decimal | null {
   }
 }
 
-function serialize(r: Record<string, unknown>): BankRow {
+export function serialize(r: Record<string, unknown>): BankRow {
   const d = (x: unknown) => (x instanceof Date ? x.toISOString() : x == null ? null : String(x));
   return {
     ...(r as unknown as BankRow),
@@ -237,6 +265,10 @@ function serialize(r: Record<string, unknown>): BankRow {
     hidden_at: d(r.hidden_at),
     restored_at: d(r.restored_at),
     fb_done_at: d(r.fb_done_at),
+    wa_received_at: d(r.wa_received_at),
+    reviewed_at: d(r.reviewed_at),
+    retracted_at: d(r.retracted_at),
+    receipt_id: r.receipt_id == null ? null : String(r.receipt_id),
     months: r.months == null ? null : Number(r.months),
     advance_amount: r.advance_amount == null ? null : new Decimal(String(r.advance_amount)).toFixed(2),
     imported_at: d(r.imported_at) as string,
@@ -278,6 +310,15 @@ export async function importRows(args: {
         invoiceNo = hit.invoice;
       }
     }
+    // Dec 25: this statement line confirms a WhatsApp receipt that was already booked?
+    const rc = await matchReceiptLine({
+      fingerprint, bank, date, amount, at, txnId: (r.txn_id ?? '').toString().trim().slice(0, 60) || null,
+      name: (r.name ?? '').toString(), fileName: args.fileName ?? null,
+    });
+    if (rc) {
+      out.push({ ...rc, already: true });
+      continue;
+    }
     const status = at ? 'NEW' : 'UNRECOGNIZED';
     if (at) {
       await prisma.$executeRawUnsafe(
@@ -311,8 +352,68 @@ export async function importRows(args: {
       if (ex.length) out.push({ ...serialize(ex[0]!), already: true });
     }
   }
+  // Dec 25: WhatsApp receipts inside the period of this statement that are
+  // still not confirmed by it → "Review required" (2 days for the transfer).
+  const dates = args.rows.map((x) => String(x.date ?? '')).filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x)).sort();
+  if (dates.length) {
+    const n = await prisma.$executeRawUnsafe(
+      `UPDATE bank_transactions
+          SET confirm_state='REVIEW',
+              review_note=concat_ws(' · ', review_note, $4)
+        WHERE source='receipt' AND confirm_state='PENDING' AND status='APPLIED' AND bank=$1
+          AND txn_date >= $2::date AND txn_date <= ($3::date - 2)`,
+      bank, dates[0], dates[dates.length - 1],
+      `Not found in the ${bank.toUpperCase()} statement ${args.fileName ?? ''} (statement ${dates[0]} → ${dates[dates.length - 1]}, uploaded by ${args.user ?? '?'})`,
+    );
+    if (n) logger.warn({ bank, n }, 'bank.receipts.review-required');
+  }
   logger.info({ bank, file: args.fileName, rows: args.rows.length, stored: out.length, skipped }, 'bank.import');
   return { rows: out, skipped };
+}
+
+/**
+ * A statement line that is the real bank booking of a WhatsApp receipt line
+ * (same amount, and same transaction number or same AT-number within a few
+ * days) does not become a second line: the receipt line becomes "Processed
+ * automatically". Re-importing the same statement later finds it via the alias.
+ */
+async function matchReceiptLine(a: {
+  fingerprint: string; bank: string; date: string; amount: Decimal; at: string | null; txnId: string | null; name: string; fileName: string | null;
+}): Promise<BankRow | null> {
+  const alias = await prisma.$queryRawUnsafe<Array<{ target: string }>>(
+    `SELECT target FROM bank_fp_alias WHERE fingerprint=$1`, a.fingerprint,
+  );
+  if (alias.length) {
+    const t = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+      `UPDATE bank_transactions SET import_count = import_count + 1 WHERE fingerprint=$1 RETURNING *`, alias[0]!.target,
+    );
+    return t.length ? serialize(t[0]!) : null;
+  }
+  const hit = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+    `SELECT * FROM bank_transactions
+      WHERE source='receipt' AND confirm_state IN ('PENDING','REVIEW') AND status IN ('APPLIED','FAILED','NEW')
+        AND amount=$1::numeric AND (bank=$2 OR bank='other')
+        AND ( ($3::text IS NOT NULL AND txn_id=$3)
+              OR ($4::text IS NOT NULL AND at_number=$4 AND txn_date BETWEEN ($5::date - 4) AND ($5::date + 1)) )
+      ORDER BY (txn_id=$3) DESC NULLS LAST, txn_date LIMIT 1`,
+    a.amount.toFixed(2), a.bank, a.txnId, a.at, a.date,
+  );
+  if (!hit.length) return null;
+  const fp = String(hit[0]!.fingerprint);
+  await prisma.$executeRawUnsafe(
+    `INSERT INTO bank_fp_alias (fingerprint, target) VALUES ($1,$2) ON CONFLICT DO NOTHING`, a.fingerprint, fp,
+  );
+  const u = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+    `UPDATE bank_transactions
+        SET confirm_state='AUTO_OK', matched_fp=$2, import_count = import_count + 1,
+            bank = CASE WHEN bank='other' THEN $3 ELSE bank END, txn_id = COALESCE(txn_id, $4),
+            review_note = concat_ws(' · ', review_note, $5)
+      WHERE fingerprint=$1 RETURNING *`,
+    fp, a.fingerprint, a.bank, a.txnId,
+    `Confirmed by bank statement ${a.fileName ?? ''} (${a.date}, ${a.name || 'no name'})`,
+  );
+  logger.info({ receiptFp: fp, statementFp: a.fingerprint }, 'bank.receipt.confirmed');
+  return u.length ? serialize(u[0]!) : null;
 }
 
 /**

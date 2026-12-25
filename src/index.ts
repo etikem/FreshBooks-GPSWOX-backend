@@ -23,7 +23,10 @@ app.use(helmet());
 app.use('/webhooks', webhookRouter);
 
 // Everything else gets JSON parsing.
-app.use(express.json({ limit: '1mb' }));
+// Dec 25: a bank receipt (PDF/photo, base64) can be a few MB; everything else stays at 1 MB.
+const jsonSmall = express.json({ limit: '1mb' });
+const jsonReceipt = express.json({ limit: '16mb' });
+app.use((req, res, next) => (req.path === '/bank/receipt' ? jsonReceipt : jsonSmall)(req, res, next));
 
 // CORS for the admin dashboard. Allowlist driven by CORS_ORIGINS env.
 const corsAllowlist = env.CORS_ORIGINS.split(',')

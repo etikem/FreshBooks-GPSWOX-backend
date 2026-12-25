@@ -308,6 +308,22 @@ export class FreshBooksService {
     return String(id);
   }
 
+  /**
+   * Delete a payment (FreshBooks "vis_state 1" = deleted; the invoice balance
+   * goes back up). Used only by "Retract payment" on the Bank page.
+   */
+  async deletePayment(paymentId: string): Promise<void> {
+    const url = `/accounting/account/${this.accountId}/payments/payments/${paymentId}`;
+    try {
+      await this.http.put(url, { payment: { vis_state: 1 } }, { noTransientRetry: true } as Record<string, unknown>);
+    } catch (err) {
+      const status = (err as { status?: number }).status;
+      if (status === 404) return; // already gone
+      throw rewriteAuthError(err);
+    }
+    logger.info({ paymentId }, 'freshbooks.payment.deleted');
+  }
+
   /** Active recurring profiles ("invoice profiles") of one client, with next_issue_date. */
   async listInvoiceProfilesForClient(customerId: string): Promise<Record<string, unknown>[]> {
     let res;
