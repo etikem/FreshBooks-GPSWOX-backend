@@ -14,7 +14,7 @@ import crypto from 'crypto';
 import axios from 'axios';
 import { prisma } from '../db/prisma';
 import { logger } from '../utils/logger';
-import { processReceipt, dueDateReply } from './receipt.service';
+import { processReceipt, dueDateReply, T } from './receipt.service';
 
 const GRAPH = 'https://graph.facebook.com/v25.0';
 const enabled = () => process.env.WA_RECEIPTS_ENABLED === '1';
@@ -151,7 +151,7 @@ export async function handleInbound(m: Inbound): Promise<void> {
         if (!enabled()) return void (await mark('disabled'));
         await prisma.$executeRawUnsafe(`DELETE FROM wa_pending_receipt WHERE wa_from=$1`, m.from);
         const r = await processReceipt({ receiptId: p[0]!.receipt_id, at: body, waFrom: m.from, receivedAt, user: 'WhatsApp robot' });
-        await sendText(m.from, r.outcome === 'NO_AT' ? 'Could not process, please contact us.' : r.reply);
+        await sendText(m.from, r.outcome === 'NO_AT' ? await T('contact') : r.reply);
         return void (await mark(`receipt-at:${r.outcome}:${r.receiptId}`));
       }
     }

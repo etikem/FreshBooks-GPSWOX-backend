@@ -195,6 +195,31 @@ export const REPLIES = {
   dueDate: (exp: string) => `Your ABC Track due date is ${exp}`,
 };
 
+/**
+ * The texts the owner wrote on storeshine.net → WhatsApp Robot Texts (Papiamentu + English),
+ * cached 60 s. If that page can't be reached, the English texts above are used.
+ */
+let textCache: { at: number; texts: Record<string, string> } | null = null;
+export async function T(key: keyof typeof REPLIES, vars: Record<string, string> = {}): Promise<string> {
+  if (!textCache || Date.now() - textCache.at > 60_000) {
+    try {
+      const r = await fraudApi({ action: 'texts' });
+      const texts = (r?.texts ?? null) as Record<string, string> | null;
+      if (texts && typeof texts === 'object') textCache = { at: Date.now(), texts };
+    } catch (e) {
+      logger.warn({ err: (e as Error).message }, 'receipt.texts.unavailable');
+    }
+  }
+  let t = textCache?.texts?.[key];
+  if (!t || !t.trim()) {
+    const d = REPLIES[key];
+    t = typeof d === 'function'
+      ? (d as (...a: string[]) => string)(...(key === 'partial' ? [vars.total ?? '', vars.paid ?? '', vars.rest ?? ''] : [vars.date ?? '']))
+      : d;
+  }
+  return t.replace(/\{(date|total|paid|rest)\}/g, (_m, k: string) => vars[k] ?? '');
+}
+
 // ─── Fraud list (lives on storeshine.net, MySQL) ─────────────────────────────
 
 async function fraudApi(body: Record<string, unknown>): Promise<Record<string, unknown> | null> {
@@ -272,9 +297,9 @@ async function openBalance(at: string): Promise<Decimal> {
 async function bookedReply(at: string, row: BankRow, paid: Decimal): Promise<{ outcome: 'PROCESSED' | 'PARTIAL'; reply: string }> {
   const rest = await openBalance(at);
   if (rest.gt(0)) {
-    return { outcome: 'PARTIAL', reply: REPLIES.partial(paid.plus(rest).toFixed(2), paid.toFixed(2), rest.toFixed(2)) };
+    return { outcome: 'PARTIAL', reply: await T('partial', { total: paid.plus(rest).toFixed(2), paid: paid.toFixed(2), rest: rest.toFixed(2) }) };
   }
-  return { outcome: 'PROCESSED', reply: REPLIES.processed(await expiryFor(at, row)) };
+  return { outcome: 'PROCESSED', reply: await T('processed', { date: await expiryFor(at, row) }) };
 }
 
 export async function processReceipt(args: {
@@ -320,7 +345,7 @@ export async function processReceipt(args: {
 
   // 2. Fraud list: the WhatsApp number first (before spending anything on it).
   if (waFrom && (await fraudCheck(waFrom, null))) {
-    return saveOutcome(id, { ...base, outcome: 'FRAUD_LIST', reply: REPLIES.fraud, detail: 'WhatsApp number is on the fraud list' });
+    return saveOutcome(id, { ...base, outcome: 'FRAUD_LIST', reply: await T('fraud'), detail: 'WhatsApp number is on the fraud list' });
   }
 
   // 3. Read the file.
@@ -330,17 +355,17 @@ export async function processReceipt(args: {
     } catch (e) {
       logger.error({ err: (e as Error).message, receipt: id }, 'receipt.read.failed');
       if ((e as { status?: number }).status === 503) throw e;
-      return saveOutcome(id, { ...base, outcome: 'UNREADABLE', reply: REPLIES.unreadable, detail: (e as Error).message });
+      return saveOutcome(id, { ...base, outcome: 'UNREADABLE', reply: await T('unreadable'), detail: (e as Error).message });
     }
   }
   base.extracted = ex;
   const amount = ex.amount != null ? toMoney(ex.amount) : null;
   const date = ex.date && /^\d{4}-\d{2}-\d{2}$/.test(ex.date) ? ex.date : null;
   if (!ex.is_payment_receipt || !amount || amount.lte(0) || !date) {
-    return saveOutcome(id, { ...base, outcome: 'UNREADABLE', reply: REPLIES.unreadable, detail: 'Not a readable bank receipt (amount/date missing)' });
+    return saveOutcome(id, { ...base, outcome: 'UNREADABLE', reply: await T('unreadable'), detail: 'Not a readable bank receipt (amount/date missing)' });
   }
   if (!paidToUs(ex)) {
-    return saveOutcome(id, { ...base, outcome: 'NOT_TO_US', reply: REPLIES.notToUs, detail: `Paid to "${ex.beneficiary_name}", not to StoreShine` });
+    return saveOutcome(id, { ...base, outcome: 'NOT_TO_US', reply: await T('notToUs'), detail: `Paid to "${ex.beneficiary_name}", not to StoreShine` });
   }
 
   // 4. AT-number: given by the customer, or in the description / invoice number.
@@ -358,9 +383,9 @@ export async function processReceipt(args: {
   }
   base.at = at;
   if (at && (await fraudCheck(waFrom, at))) {
-    return saveOutcome(id, { ...base, outcome: 'FRAUD_LIST', reply: REPLIES.fraud, detail: `AT-${at} is on the fraud list` });
+    return saveOutcome(id, { ...base, outcome: 'FRAUD_LIST', reply: await T('fraud'), detail: `AT-${at} is on the fraud list` });
   }
-  if (!at) return saveOutcome(id, { ...base, outcome: 'NO_AT', reply: REPLIES.noAt });
+  if (!at) return saveOutcome(id, { ...base, outcome: 'NO_AT', reply: await T('noAt') });
 
   // 5. Is this transaction already on the Bank page?
   const txn = (ex.transaction_id ?? '').trim().slice(0, 60) || null;
@@ -384,13 +409,13 @@ export async function processReceipt(args: {
     if (!match) {
       const why = `Receipt does not match bank line ${row.txn_date} ${row.amount} ${row.name ?? ''} (receipt: ${date} ${amount.toFixed(2)} ${ex.payer_name ?? ''}, AT-${at})`;
       await fraudSuspect(waFrom, at, ex.payer_name, why, row.fingerprint);
-      return saveOutcome(id, { ...base, outcome: 'MISMATCH', reply: REPLIES.mismatch, detail: why });
+      return saveOutcome(id, { ...base, outcome: 'MISMATCH', reply: await T('mismatch'), detail: why });
     }
     if (row.status === 'APPLIED' || row.status === 'ALREADY') {
-      return saveOutcome(id, { ...base, outcome: 'ALREADY', reply: REPLIES.already(await expiryFor(at, row)) });
+      return saveOutcome(id, { ...base, outcome: 'ALREADY', reply: await T('already', { date: await expiryFor(at, row) }) });
     }
     if (row.status === 'RETRACTED') {
-      return saveOutcome(id, { ...base, outcome: 'FAILED', reply: REPLIES.contact, detail: 'This payment was retracted before' });
+      return saveOutcome(id, { ...base, outcome: 'FAILED', reply: await T('contact'), detail: 'This payment was retracted before' });
     }
     if (['NEW', 'FAILED', 'UNRECOGNIZED'].includes(row.status)) {
       // On the statement already but not booked yet: book it now = confirmed by the bank.
@@ -404,7 +429,7 @@ export async function processReceipt(args: {
       await setLineReceiptInfo(row.fingerprint, { waFrom, receivedAt, receiptId: id });
       return finishBooking(id, base, row.fingerprint, at, amount, user);
     }
-    return saveOutcome(id, { ...base, outcome: 'FAILED', reply: REPLIES.contact, detail: `Bank line is ${row.status}` });
+    return saveOutcome(id, { ...base, outcome: 'FAILED', reply: await T('contact'), detail: `Bank line is ${row.status}` });
   }
 
   // 6. New payment: add it to the Bank page as "Pending confirmation" and book it.
@@ -436,10 +461,10 @@ async function finishBooking(
     const msg = (e as Error).message;
     await prisma.$executeRawUnsafe(`UPDATE bank_transactions SET status='FAILED', result=$2 WHERE fingerprint=$1 AND status='NEW'`, fp, msg);
     const cur = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(`SELECT * FROM bank_transactions WHERE fingerprint=$1`, fp);
-    return saveOutcome(id, { ...base, row: cur.length ? serialize(cur[0]!) : null, outcome: 'FAILED', reply: REPLIES.contact, detail: msg });
+    return saveOutcome(id, { ...base, row: cur.length ? serialize(cur[0]!) : null, outcome: 'FAILED', reply: await T('contact'), detail: msg });
   }
   if (row.status !== 'APPLIED') {
-    return saveOutcome(id, { ...base, row, outcome: 'FAILED', reply: REPLIES.contact, detail: row.result ?? row.status });
+    return saveOutcome(id, { ...base, row, outcome: 'FAILED', reply: await T('contact'), detail: row.result ?? row.status });
   }
   const r = await bookedReply(at, row, amount);
   return saveOutcome(id, { ...base, row, ...r });
@@ -451,7 +476,7 @@ export async function dueDateReply(atIn: string): Promise<string | null> {
   if (!at) return null;
   const c = await prisma.client.findFirst({ where: { freshbooksClientId: at.replace(/^0+/, '') || at } });
   if (!c) return null;
-  return REPLIES.dueDate(c.isUnlimited ? 'unlimited' : c.accessExpiresAt ? dmy(c.accessExpiresAt) : '-');
+  return T('dueDate', { date: c.isUnlimited ? 'unlimited' : c.accessExpiresAt ? dmy(c.accessExpiresAt) : '-' });
 }
 
 export async function receiptFile(id: string): Promise<{ mime: string; fileName: string; data: string } | null> {
