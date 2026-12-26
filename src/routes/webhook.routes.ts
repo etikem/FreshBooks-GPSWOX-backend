@@ -1,6 +1,7 @@
 import { Router, raw } from 'express';
 import { freshbooksWebhookHandler } from '../controllers/webhook.controller';
-import { verifyMetaSignature, handleWebhook } from '../services/whatsapp-inbox.service';
+import { verifyMetaSignature, handleWebhook, verifyTwilioSignature, fromTwilio, handleInbound } from '../services/whatsapp-inbox.service';
+import { urlencoded } from 'express';
 import { logger } from '../utils/logger';
 
 export const webhookRouter = Router();
@@ -38,4 +39,17 @@ webhookRouter.post('/whatsapp', raw({ type: '*/*', limit: '2mb' }), (req, res) =
     return;
   }
   handleWebhook(body).catch((err) => logger.error({ err: (err as Error).message }, 'wa.webhook.failed'));
+});
+
+// ─── Dec 26: alert number 689-5711 (Twilio) — customers send their receipt there ──
+webhookRouter.post('/twilio-wa', urlencoded({ extended: false, limit: '1mb' }), (req, res) => {
+  const params = (req.body ?? {}) as Record<string, string>;
+  const base = (process.env.PUBLIC_BASE_URL ?? 'https://api-freshbooks-storeshine.onrender.com').replace(/\/+$/, '');
+  if (!verifyTwilioSignature(`${base}${req.originalUrl}`, params, req.header('x-twilio-signature'))) {
+    res.sendStatus(403);
+    return;
+  }
+  res.type('text/xml').send('<Response></Response>'); // no automatic Twilio reply; we answer via the API
+  const m = fromTwilio(params);
+  if (m) handleInbound(m).catch((err) => logger.error({ err: (err as Error).message, from: m.from }, 'wa.twilio.inbound.failed'));
 });
