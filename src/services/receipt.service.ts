@@ -176,6 +176,15 @@ const dmy = (d: Date | string | null | undefined): string => {
   return `${p(c.getUTCDate())}-${p(c.getUTCMonth() + 1)}-${c.getUTCFullYear()}`;
 };
 
+/** Date for the customer: "10 January 2027 8:00AM" (Curaçao date; accounts close at 8:00 AM). */
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+export function longDate(d: Date | string | null | undefined): string {
+  if (!d) return '';
+  const x = typeof d === 'string' ? new Date(d) : d;
+  const c = new Date(x.getTime() - 4 * 3600000);
+  return `${c.getUTCDate()} ${MONTHS[c.getUTCMonth()]} ${c.getUTCFullYear()} 8:00AM`;
+}
+
 /** Customer replies. One place, so the wording can be changed easily. */
 export const REPLIES = {
   fraud: 'Payment cannot be processed. Please contact us.',
@@ -265,10 +274,10 @@ export type ReceiptResult = {
 };
 
 async function expiryFor(at: string, row?: BankRow | null): Promise<string> {
-  if (row?.abc_expires_at) return dmy(row.abc_expires_at);
+  if (row?.abc_expires_at) return longDate(row.abc_expires_at);
   const c = await prisma.client.findFirst({ where: { freshbooksClientId: at } });
   if (c?.isUnlimited) return 'unlimited';
-  return c?.accessExpiresAt ? dmy(c.accessExpiresAt) : '-';
+  return c?.accessExpiresAt ? longDate(c.accessExpiresAt) : '-';
 }
 
 async function saveOutcome(id: string, r: Omit<ReceiptResult, 'receiptId'>): Promise<ReceiptResult> {
@@ -483,7 +492,7 @@ export async function dueDateReply(atIn: string): Promise<string | null> {
   if (!at) return null;
   const c = await prisma.client.findFirst({ where: { freshbooksClientId: at.replace(/^0+/, '') || at } });
   if (!c) return null;
-  return T('dueDate', { date: c.isUnlimited ? 'unlimited' : c.accessExpiresAt ? dmy(c.accessExpiresAt) : '-' });
+  return T('dueDate', { date: c.isUnlimited ? 'unlimited' : c.accessExpiresAt ? longDate(c.accessExpiresAt) : '-' });
 }
 
 export async function receiptFile(id: string): Promise<{ mime: string; fileName: string; data: string } | null> {
