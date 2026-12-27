@@ -217,7 +217,14 @@ export async function T(key: keyof typeof REPLIES, vars: Record<string, string> 
       ? (d as (...a: string[]) => string)(...(key === 'partial' ? [vars.total ?? '', vars.paid ?? '', vars.rest ?? ''] : [vars.date ?? '']))
       : d;
   }
-  return t.replace(/\{(date|total|paid|rest)\}/g, (_m, k: string) => vars[k] ?? '');
+  // {greeting} / {greeting_en}: by the time in Curaçao (UTC-4).
+  const h = new Date(Date.now() - 4 * 3600000).getUTCHours();
+  const all: Record<string, string> = {
+    greeting: h < 12 ? 'Bondia' : h < 18 ? 'Bontardi' : 'Bonochi',
+    greeting_en: h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening',
+    ...vars,
+  };
+  return t.replace(/\{(date|total|paid|rest|greeting|greeting_en)\}/g, (_m, k: string) => all[k] ?? '');
 }
 
 // ─── Fraud list (lives on storeshine.net, MySQL) ─────────────────────────────
