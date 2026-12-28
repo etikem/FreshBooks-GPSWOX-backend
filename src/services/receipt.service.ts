@@ -54,6 +54,11 @@ function ensureReceiptTables(): Promise<void> {
           created_by  text,
           created_at  timestamptz NOT NULL DEFAULT now()
         )`);
+      // Dec 28 one-off: a re-sent receipt (AT-1920331) was marked 'Processed automatically' by mistake.
+      await prisma.$executeRawUnsafe(
+        `UPDATE bank_transactions SET confirm_state='PENDING'
+          WHERE source='receipt' AND confirm_state='AUTO_OK' AND matched_fp IS NULL AND txn_id='98D0-58F0-024D-4BB9'`,
+      );
     })().catch((e) => {
       ready = null;
       throw e;
@@ -561,7 +566,8 @@ export async function processReceipt(args: {
       await prisma.$executeRawUnsafe(
         `UPDATE bank_transactions SET at_number=COALESCE(at_number,$2), invoice_number=COALESCE(invoice_number,$3),
                 status=CASE WHEN status='UNRECOGNIZED' THEN 'NEW' ELSE status END,
-                source='receipt', confirm_state='AUTO_OK'
+                confirm_state = CASE WHEN source='receipt' THEN confirm_state ELSE 'AUTO_OK' END, -- a re-sent receipt is not a bank confirmation
+                source='receipt'
           WHERE fingerprint=$1`,
         row.fingerprint, at, invoiceNo,
       );
