@@ -237,6 +237,7 @@ export async function T(key: keyof typeof REPLIES, vars: Record<string, string> 
     ...vars,
   };
   if (all.date && all.date !== '-') all.date = `*${all.date}*`; // WhatsApp bold
+  if (all.at) all.at = `*${all.at}*`;
   return t.replace(/\{(date|total|paid|rest|greeting|greeting_en|at)\}/g, (_m, k: string) => all[k] ?? '');
 }
 
