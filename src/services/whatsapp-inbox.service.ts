@@ -160,7 +160,7 @@ export async function handleInbound(m: Inbound): Promise<void> {
     const only = AT_ONLY.exec(body);
     if (only) {
       if (!enabled()) return void (await mark('disabled'));
-      const reply = await dueDateReply(only[1]!);
+      const reply = await dueDateReply(body);
       if (reply) {
         await sendText(m.from, reply);
         return void (await mark('due-date'));

@@ -203,6 +203,7 @@ export const REPLIES = {
     `Payment processed, but a balance of XCG ${rest} is still pending.\n\nTotal outstanding was: XCG ${total}\nPaid: XCG ${paid}\nRemaining: XCG ${rest}\n\n` +
     'Please pay the rest and send the payment PDF again to process it. Remember to add your AT-number or invoice number.',
   contact: 'Could not process, please contact us.',
+  atNotFound: (at: string) => `We could not find ${at}. Please check the AT-number and send it again.`,
   dueDate: (exp: string) => `Your ABC Track due date is ${exp}`,
 };
 
@@ -225,7 +226,7 @@ export async function T(key: keyof typeof REPLIES, vars: Record<string, string> 
   if (!t || !t.trim()) {
     const d = REPLIES[key];
     t = typeof d === 'function'
-      ? (d as (...a: string[]) => string)(...(key === 'partial' ? [vars.total ?? '', vars.paid ?? '', vars.rest ?? ''] : [vars.date ?? '']))
+      ? (d as (...a: string[]) => string)(...(key === 'partial' ? [vars.total ?? '', vars.paid ?? '', vars.rest ?? ''] : key === 'atNotFound' ? [vars.at ?? ''] : [vars.date ?? '']))
       : d;
   }
   // {greeting} / {greeting_en}: by the time in Curaçao (UTC-4).
@@ -235,7 +236,7 @@ export async function T(key: keyof typeof REPLIES, vars: Record<string, string> 
     greeting_en: h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening',
     ...vars,
   };
-  return t.replace(/\{(date|total|paid|rest|greeting|greeting_en)\}/g, (_m, k: string) => all[k] ?? '');
+  return t.replace(/\{(date|total|paid|rest|greeting|greeting_en|at)\}/g, (_m, k: string) => all[k] ?? '');
 }
 
 // ─── Fraud list (lives on storeshine.net, MySQL) ─────────────────────────────
@@ -615,13 +616,19 @@ async function finishBooking(
 }
 
 /** Customer sends only an AT-number: their ABC Track due date. */
-export async function dueDateReply(atIn: string): Promise<string | null> {
-  const at = String(atIn).match(/(\d{4,8})/)?.[1];
+/**
+ * Customer sent only an AT-number. Known customer with an ABC Track date →
+ * the due date. Not found (or not linked to ABC Track) → "AT-number not
+ * found, check it", but only when they really wrote "AT…" (a bare number may
+ * be something else, e.g. a phone number: then we stay silent).
+ */
+export async function dueDateReply(text: string): Promise<string | null> {
+  const at = String(text).match(/(\d{4,8})/)?.[1]?.replace(/^0+/, '');
   if (!at) return null;
-  const c = await prisma.client.findFirst({ where: { freshbooksClientId: at.replace(/^0+/, '') || at } });
-  if (!c) return null;
-  const date = await expiryFor(c.freshbooksClientId);
-  if (date === '-') return null; // not linked to ABC Track: no date to give, the staff answers
+  const wroteAt = /\bat[\s\-_.:#]*\d/i.test(String(text));
+  const c = await prisma.client.findFirst({ where: { freshbooksClientId: at } });
+  const date = c ? await expiryFor(c.freshbooksClientId) : '-';
+  if (date === '-') return wroteAt ? T('atNotFound', { at: `AT-${at}` }) : null;
   return T('dueDate', { date });
 }
 
