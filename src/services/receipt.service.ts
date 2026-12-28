@@ -236,6 +236,7 @@ export async function T(key: keyof typeof REPLIES, vars: Record<string, string> 
     greeting_en: h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening',
     ...vars,
   };
+  if (all.date && all.date !== '-') all.date = `*${all.date}*`; // WhatsApp bold
   return t.replace(/\{(date|total|paid|rest|greeting|greeting_en|at)\}/g, (_m, k: string) => all[k] ?? '');
 }
 
