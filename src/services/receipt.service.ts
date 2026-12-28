@@ -618,12 +618,17 @@ async function finishBooking(
     try {
       const info = await officeLookup(`AT-${at}`);
       const fee = info?.recurring?.count === 1 && info.recurring.amount ? new Decimal(info.recurring.amount) : null;
-      const n = fee && fee.gt(0) && amount.mod(fee).isZero() ? amount.div(fee).toNumber() : 0;
-      if (n >= 1 && n <= 12) {
+      // Whole months only; anything extra (paid too much) stays on the bank line for the staff.
+      const n = fee && fee.gt(0) ? Math.min(12, Math.floor(amount.div(fee).toNumber())) : 0;
+      if (n >= 1) {
+        const adv = fee!.times(n);
+        const extra = amount.minus(adv);
         await prisma.$executeRawUnsafe(
           `UPDATE bank_transactions SET months=$2, advance_amount=$3::numeric,
                   review_note = concat_ws(' · ', review_note, $4) WHERE fingerprint=$1 AND status='FAILED'`,
-          fp, n, amount.toFixed(2), `No open invoice: booked as ${n} month${n > 1 ? 's' : ''} in advance (paid before the new invoice)`,
+          fp, n, adv.toFixed(2),
+          `No open invoice: booked as ${n} month${n > 1 ? 's' : ''} in advance (paid before the new invoice)` +
+            (extra.gt(0) ? ` · ⚠ XCG ${extra.toFixed(2)} paid too much: NOT booked, refund or credit` : ''),
         );
         row = await processRow(fp, user, { months: n });
       }

@@ -413,6 +413,25 @@ export class FreshBooksService {
     };
   }
 
+  /**
+   * Email an invoice to the client through FreshBooks (their normal invoice
+   * email; a paid invoice shows as PAID = the customer's receipt).
+   */
+  async emailInvoice(invoiceId: string, to: string[]): Promise<void> {
+    const recipients = to.map((x) => String(x).trim()).filter((x) => /@/.test(x));
+    if (!recipients.length) throw new Error('no email address');
+    try {
+      await this.http.put(
+        `/accounting/account/${this.accountId}/invoices/invoices/${invoiceId}`,
+        { invoice: { action_email: true, email_recipients: recipients, email_include_pdf: true } },
+        { noTransientRetry: true } as Record<string, unknown>,
+      );
+    } catch (err) {
+      throw rewriteAuthError(err);
+    }
+    logger.info({ invoiceId, to: recipients.length }, 'freshbooks.invoice.emailed');
+  }
+
   /** Find one invoice by its invoice number (e.g. "012220"). Read-only. */
   async findInvoiceByNumber(
     invoiceNumber: string,

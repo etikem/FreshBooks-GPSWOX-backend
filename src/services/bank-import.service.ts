@@ -623,10 +623,10 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
         if (k > 0) invoices.unshift(...invoices.splice(k, 1));
       }
       const openPart = profile ? amount.minus(advAmount) : amount;
-      if (!invoices.length && openPart.gt(0) && row.kind === 'office') {
+      if (!invoices.length && openPart.gt(0) && row.kind === 'office' && !profile) {
         return finish(fp, 'FAILED', `No open invoice for AT-${at}. Nothing was booked.`, { clientName });
       }
-      if (!invoices.length && openPart.gt(0)) {
+      if (!invoices.length && openPart.gt(0) && !profile) {
         // Nothing open in FreshBooks. Only "Already processed" when FreshBooks
         // really has THIS payment (same amount, dated within 7 days, booked by
         // hand). Otherwise it is not in FreshBooks at all (e.g. next month paid
@@ -718,7 +718,18 @@ export async function processRow(fp: string, user?: string, opts: ProcessOpts = 
         created.push(pid);
         createdInfo.push({ id: pid, invoiceId: inv.id, amount: total.toFixed(2), currency: cur, paidAt: new Date(`${row.txn_date}T12:00:00Z`) });
         prepaidInfo = { paymentId: pid, months: advMonths, through };
-        advText = ` · ${advMonths} months in advance: invoice ${inv.number ?? inv.id} (${total.toFixed(2)}, ${monLabel(next)} – ${monLabel(through)})`;
+        // Dec 28: the customer gets the PAID invoice by email (his receipt) instead of a new invoice later.
+        let mailed = '';
+        try {
+          const mail = String((fbClient as Record<string, unknown>).email ?? '').trim();
+          if (mail) {
+            await freshbooksService.emailInvoice(inv.id, [mail]);
+            mailed = ` · PAID invoice emailed to ${mail}`;
+          } else mailed = ' · no email address in FreshBooks: PAID invoice not emailed';
+        } catch (e) {
+          mailed = ` · ⚠ PAID invoice not emailed (${(e as Error).message})`;
+        }
+        advText = ` · ${advMonths} months in advance: invoice ${inv.number ?? inv.id} (${total.toFixed(2)}, ${monLabel(next)} – ${monLabel(through)})${mailed}`;
         if (total.minus(advAmount).abs().gt(0.009)) advText += ` [invoice total differs from ${advAmount.toFixed(2)} by rounding]`;
         let moved: string | null = null;
         try {
