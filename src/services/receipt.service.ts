@@ -18,6 +18,7 @@ import { logger } from '../utils/logger';
 import { freshbooksService } from './freshbooks.service';
 import { evaluateAndApply, refreshLastPaymentAt } from './webhook.service';
 import { request as abctrackRequest } from './abctrack-session';
+import { abctrackService } from './abctrack.service';
 import {
   BankRow,
   clientForInvoiceNumber,
@@ -356,10 +357,29 @@ export type ReceiptResult = {
   detail?: string;
 };
 
+/** ABC Track's own expiry ("10-01-2027 08:00:00 AM" = DD-MM-YYYY) → "10 January 2027 8:00AM". */
+export function abcDisplayDate(s: string | null | undefined): string | null {
+  const v = String(s ?? '').trim();
+  if (/^unlimited$/i.test(v)) return 'Unlimited';
+  const m = /^(\d{2})-(\d{2})-(\d{4})\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*([AP]M)?/i.exec(v);
+  if (!m) return null;
+  return `${Number(m[1])} ${MONTHS[Number(m[2]) - 1]} ${m[3]} ${Number(m[4])}:${m[5]}${(m[6] ?? '').toUpperCase()}`;
+}
+
+/** The date the customer really has: read from ABC Track, else our copy. */
 async function expiryFor(at: string, row?: BankRow | null): Promise<string> {
-  if (row?.abc_expires_at) return longDate(row.abc_expires_at);
   const c = await prisma.client.findFirst({ where: { freshbooksClientId: at } });
-  if (c?.isUnlimited) return 'unlimited';
+  if (c?.email) {
+    try {
+      const u = await abctrackService.findUserByEmail(c.email);
+      const d = abcDisplayDate(u?.subscription_expiration);
+      if (d) return d;
+    } catch (e) {
+      logger.warn({ err: (e as Error).message, at }, 'receipt.abc-expiry.failed');
+    }
+  }
+  if (row?.abc_expires_at) return longDate(row.abc_expires_at);
+  if (c?.isUnlimited) return 'Unlimited';
   return c?.accessExpiresAt ? longDate(c.accessExpiresAt) : '-';
 }
 
@@ -597,7 +617,7 @@ export async function dueDateReply(atIn: string): Promise<string | null> {
   if (!at) return null;
   const c = await prisma.client.findFirst({ where: { freshbooksClientId: at.replace(/^0+/, '') || at } });
   if (!c) return null;
-  return T('dueDate', { date: c.isUnlimited ? 'unlimited' : c.accessExpiresAt ? longDate(c.accessExpiresAt) : '-' });
+  return T('dueDate', { date: await expiryFor(c.freshbooksClientId) });
 }
 
 export async function receiptFile(id: string): Promise<{ mime: string; fileName: string; data: string } | null> {
