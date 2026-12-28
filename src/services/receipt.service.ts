@@ -418,7 +418,10 @@ async function bookedReply(at: string, row: BankRow, paid: Decimal): Promise<{ o
   if (rest.gt(0)) {
     return { outcome: 'PARTIAL', reply: await T('partial', { total: paid.plus(rest).toFixed(2), paid: paid.toFixed(2), rest: rest.toFixed(2) }) };
   }
-  return { outcome: 'PROCESSED', reply: await T('processed', { date: await expiryFor(at, row) }) };
+  const date = await expiryFor(at, row);
+  // Booked, but the customer's ABC Track account is not linked (no date): the office checks it.
+  if (date === '-') return { outcome: 'PROCESSED', reply: await T('contact') };
+  return { outcome: 'PROCESSED', reply: await T('processed', { date }) };
 }
 
 export async function processReceipt(args: {
@@ -617,7 +620,9 @@ export async function dueDateReply(atIn: string): Promise<string | null> {
   if (!at) return null;
   const c = await prisma.client.findFirst({ where: { freshbooksClientId: at.replace(/^0+/, '') || at } });
   if (!c) return null;
-  return T('dueDate', { date: await expiryFor(c.freshbooksClientId) });
+  const date = await expiryFor(c.freshbooksClientId);
+  if (date === '-') return null; // not linked to ABC Track: no date to give, the staff answers
+  return T('dueDate', { date });
 }
 
 export async function receiptFile(id: string): Promise<{ mime: string; fileName: string; data: string } | null> {
