@@ -26,6 +26,7 @@ import {
   extractAtNumber,
   extractInvoiceNumbers,
   norm,
+  officeLookup,
   processRow,
   serialize,
   toMoney,
@@ -609,6 +610,26 @@ async function finishBooking(
     await prisma.$executeRawUnsafe(`UPDATE bank_transactions SET status='FAILED', result=$2 WHERE fingerprint=$1 AND status='NEW'`, fp, msg);
     const cur = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(`SELECT * FROM bank_transactions WHERE fingerprint=$1`, fp);
     return saveOutcome(id, { ...base, row: cur.length ? serialize(cur[0]!) : null, outcome: 'FAILED', reply: await T('contact'), detail: msg });
+  }
+  // Paid before the new monthly invoice exists (e.g. late December for January):
+  // when the amount is exactly 1–12 × the monthly fee, book it as months in
+  // advance, like the "months in advance" option on the Bank page.
+  if (row.status === 'FAILED' && /^No open invoice/.test(row.result ?? '')) {
+    try {
+      const info = await officeLookup(`AT-${at}`);
+      const fee = info?.recurring?.count === 1 && info.recurring.amount ? new Decimal(info.recurring.amount) : null;
+      const n = fee && fee.gt(0) && amount.mod(fee).isZero() ? amount.div(fee).toNumber() : 0;
+      if (n >= 1 && n <= 12) {
+        await prisma.$executeRawUnsafe(
+          `UPDATE bank_transactions SET months=$2, advance_amount=$3::numeric,
+                  review_note = concat_ws(' · ', review_note, $4) WHERE fingerprint=$1 AND status='FAILED'`,
+          fp, n, amount.toFixed(2), `No open invoice: booked as ${n} month${n > 1 ? 's' : ''} in advance (paid before the new invoice)`,
+        );
+        row = await processRow(fp, user, { months: n });
+      }
+    } catch (e) {
+      logger.warn({ err: (e as Error).message, fp, at }, 'receipt.advance.failed');
+    }
   }
   if (row.status !== 'APPLIED') {
     return saveOutcome(id, { ...base, row, outcome: 'FAILED', reply: await T('contact'), detail: row.result ?? row.status });
