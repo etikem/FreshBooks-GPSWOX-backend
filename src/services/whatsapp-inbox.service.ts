@@ -128,7 +128,8 @@ export async function handleInbound(m: Inbound): Promise<void> {
       data: f.data, mime: f.mime, fileName: m.media.fileName,
       waFrom: m.from, receivedAt, user: 'WhatsApp robot',
     });
-    if (isImg && r.outcome === 'UNREADABLE') return void (await mark('photo-not-a-receipt'));
+    // Not a bank receipt (contract, invoice, car photo…): say nothing, the staff handles it.
+    if (r.outcome === 'UNREADABLE') return void (await mark(isImg ? 'photo-not-a-receipt' : 'file-not-a-receipt'));
     if (r.outcome === 'NO_AT') {
       await prisma.$executeRawUnsafe(
         `INSERT INTO wa_pending_receipt (wa_from, receipt_id) VALUES ($1,$2)

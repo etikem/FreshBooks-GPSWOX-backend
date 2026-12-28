@@ -17,6 +17,7 @@ import { prisma } from '../db/prisma';
 import { logger } from '../utils/logger';
 import { freshbooksService } from './freshbooks.service';
 import { evaluateAndApply, refreshLastPaymentAt } from './webhook.service';
+import { request as abctrackRequest } from './abctrack-session';
 import {
   BankRow,
   clientForInvoiceNumber,
@@ -259,6 +260,88 @@ async function fraudSuspect(wa: string | null, at: string | null, name: string |
   }).catch((e) => logger.error({ err: (e as Error).message }, 'receipt.fraud-add.failed'));
 }
 
+// ─── No AT-number on the receipt: find the customer another way ──────────────
+
+/** Car plates in a description: "G 85-18", "R26-15", "AB-123-45", "G-85-18". */
+export function extractPlates(text: string | null | undefined): string[] {
+  const out = new Set<string>();
+  const re = /\b([A-Z]{1,3})[\s\-.]?(\d{1,3})[\s\-.](\d{2,3})\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(String(text ?? '')))) {
+    if (/^AT$/i.test(m[1]!)) continue;
+    out.add(`${m[1]!.toUpperCase()} ${m[2]}-${m[3]}`);
+  }
+  return [...out];
+}
+const plateKey = (p: string) => p.toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+/** ABC Track object with this plate → the customer's email → AT-number. */
+async function atsForPlate(plate: string): Promise<string[]> {
+  try {
+    const r = await abctrackRequest<{ data?: { data?: { data?: Array<Record<string, unknown>> } } }>({
+      method: 'GET', url: '/ui/payload/table/admin/object/object', params: { page: 1, per_page: 20, search: plate },
+      headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' },
+    });
+    const rows = r.data?.data?.data?.data ?? [];
+    const emails = new Set<string>();
+    for (const o of rows) {
+      if (Number(o.active ?? 1) !== 1 || Number(o.deleted ?? 0) === 1) continue;
+      if (plateKey(String(o.plate_number || o.name || '')).indexOf(plateKey(plate)) === -1) continue;
+      for (const e of String(o.users_list ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean)) {
+        if (!/@storeshine\.(net|com)$/.test(e)) emails.add(e); // staff accounts are on every car
+      }
+    }
+    if (!emails.size) return [];
+    const cl = await prisma.client.findMany({ where: { email: { in: [...emails], mode: 'insensitive' } }, select: { freshbooksClientId: true } });
+    return [...new Set(cl.map((c) => c.freshbooksClientId))];
+  } catch (e) {
+    logger.warn({ err: (e as Error).message, plate }, 'receipt.plate-lookup.failed');
+    return [];
+  }
+}
+
+/** WhatsApp number → client with that phone number in FreshBooks (last 7 digits). */
+async function atsForPhone(wa: string | null): Promise<string[]> {
+  const d = String(wa ?? '').replace(/\D/g, '');
+  if (d.length < 7) return [];
+  const last7 = d.slice(-7);
+  const rows = await prisma.$queryRawUnsafe<Array<{ fb: string }>>(
+    `SELECT "freshbooksClientId" AS fb FROM clients
+      WHERE right(regexp_replace(coalesce("mobilePhone",''),'\\D','','g'),7) = $1
+         OR right(regexp_replace(coalesce("businessPhone",''),'\\D','','g'),7) = $1
+         OR right(regexp_replace(coalesce("homePhone",''),'\\D','','g'),7) = $1`,
+    last7,
+  );
+  return [...new Set(rows.map((r) => r.fb))];
+}
+
+/**
+ * Only accept a customer found this way when it is clear: one candidate (by
+ * phone and/or plate) that has an open invoice; with more candidates, the one
+ * whose open invoice is exactly this amount. Otherwise we ask for the AT-number.
+ */
+export async function guessAt(ex: Extracted, wa: string | null, amount: Decimal): Promise<{ at: string; how: string } | null> {
+  const found = new Map<string, string[]>();
+  const add = (ats: string[], how: string) => ats.forEach((a) => found.set(a, [...(found.get(a) ?? []), how]));
+  add(await atsForPhone(wa), 'WhatsApp number');
+  for (const p of extractPlates(`${ex.description ?? ''} ${ex.payer_name ?? ''}`).slice(0, 3)) add(await atsForPlate(p), `car plate ${p}`);
+  if (!found.size) return null;
+  const withOpen: Array<{ at: string; exact: boolean }> = [];
+  for (const at of found.keys()) {
+    try {
+      const inv = (await freshbooksService.listInvoicesForClient(at)).filter(
+        (i) => i.balance.gt(0) && !['draft', 'deleted'].includes(String(i.status).toLowerCase()),
+      );
+      if (inv.length) withOpen.push({ at, exact: inv.some((i) => i.balance.equals(amount)) });
+    } catch {
+      /* skip */
+    }
+  }
+  const pick = withOpen.length === 1 ? withOpen[0] : withOpen.filter((x) => x.exact).length === 1 ? withOpen.find((x) => x.exact) : undefined;
+  if (!pick) return null;
+  return { at: pick.at, how: found.get(pick.at)!.join(' + ') };
+}
+
 // ─── Main entry ─────────────────────────────────────────────────────────────
 
 export type ReceiptResult = {
@@ -401,6 +484,19 @@ export async function processReceipt(args: {
   if (at && (await fraudCheck(waFrom, at))) {
     return saveOutcome(id, { ...base, outcome: 'FRAUD_LIST', reply: await T('fraud'), detail: `AT-${at} is on the fraud list` });
   }
+  // No AT-number: try the WhatsApp number and a car plate in the description.
+  let foundBy: string | null = null;
+  if (!at) {
+    const g = await guessAt(ex, waFrom, amount).catch(() => null);
+    if (g) {
+      at = g.at;
+      foundBy = g.how;
+      base.at = at;
+      if (await fraudCheck(waFrom, at)) {
+        return saveOutcome(id, { ...base, outcome: 'FRAUD_LIST', reply: await T('fraud'), detail: `AT-${at} is on the fraud list` });
+      }
+    }
+  }
   if (!at) return saveOutcome(id, { ...base, outcome: 'NO_AT', reply: await T('noAt') });
 
   // 5. Is this transaction already on the Bank page?
@@ -443,6 +539,7 @@ export async function processReceipt(args: {
         row.fingerprint, at, invoiceNo,
       );
       await setLineReceiptInfo(row.fingerprint, { waFrom, receivedAt, receiptId: id });
+      if (foundBy) await noteFoundBy(row.fingerprint, foundBy);
       return finishBooking(id, base, row.fingerprint, at, amount, user);
     }
     return saveOutcome(id, { ...base, outcome: 'FAILED', reply: await T('contact'), detail: `Bank line is ${row.status}` });
@@ -459,7 +556,15 @@ export async function processReceipt(args: {
     fp, bankKey(ex.beneficiary_bank), date, amount.toFixed(2), ex.currency ?? null, ex.payer_name ?? null,
     ex.description ?? null, at, args.fileName ?? 'WhatsApp receipt', user, invoiceNo, txn, waFrom, receivedAt, id,
   );
+  if (foundBy) await noteFoundBy(fp, foundBy);
   return finishBooking(id, base, fp, at, amount, user);
+}
+
+async function noteFoundBy(fp: string, how: string): Promise<void> {
+  await prisma.$executeRawUnsafe(
+    `UPDATE bank_transactions SET review_note = concat_ws(' · ', review_note, $2) WHERE fingerprint=$1`,
+    fp, `No AT-number on the receipt: customer found by ${how}`,
+  );
 }
 
 async function finishBooking(
