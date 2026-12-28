@@ -377,6 +377,8 @@ export function abcDisplayDate(s: string | null | undefined): string | null {
 
 /** The date the customer really has: read from ABC Track, else our copy. */
 async function expiryFor(at: string, row?: BankRow | null): Promise<string> {
+  // Just booked: the new date the engine set (the ABC Track lookup can be cached from before the update).
+  if (row?.abc_expires_at && row.status === 'APPLIED') return longDate(row.abc_expires_at);
   const c = await prisma.client.findFirst({ where: { freshbooksClientId: at } });
   if (c?.email) {
     try {
